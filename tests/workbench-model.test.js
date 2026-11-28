@@ -16,7 +16,7 @@ test('independent API settings do not inherit memory or story generation setting
 test('cleaning rules upgrade empty, normalize literally and survive settings serialization',()=>{
     const legacy={schemaVersion:3,generation:{timeoutSec:900},tasks:{free:'保留我的提示'}};
     const upgraded=settingsWithDefaults(legacy);
-    assert.equal(upgraded.schemaVersion,4);assert.deepEqual(upgraded.cleanTags,[]);
+    assert.equal(upgraded.schemaVersion,5);assert.deepEqual(upgraded.cleanTags,[]);
     upgraded.cleanTags.push('<sxrp>');assert.deepEqual(DEFAULT_SETTINGS.cleanTags,[]);
     const saved=validateSettings({...upgraded,cleanTags:['sxrp','<SXRP>','<archive type="关系">']});
     assert.deepEqual(saved.cleanTags,['<sxrp>','<archive type="关系">']);
