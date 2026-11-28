@@ -15,7 +15,8 @@ const deferred = () => {
 };
 const tick = () => new Promise(resolve => setImmediate(resolve));
 async function until(predicate, label) {
-    for (let i = 0; i < 300 && !predicate(); i++) await tick();
+    const deadline=Date.now()+1500;
+    while(!predicate()&&Date.now()<deadline)await new Promise(resolve=>setTimeout(resolve,1));
     assert.ok(predicate(), label);
 }
 const toolTurn = toolCalls => ({ text: '', toolCalls, finishReason: 'tool_calls' });

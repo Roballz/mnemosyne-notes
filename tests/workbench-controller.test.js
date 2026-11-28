@@ -195,7 +195,7 @@ test('duplicate send gestures cannot start concurrent workbench requests',async(
     c.api.runWorkbench=api.runWorkbench;
     const first=c.send('合成请求');
     await assert.rejects(()=>c.send('重复请求'),/正在处理/);
-    for(let i=0;i<20&&!release;i++)await Promise.resolve();
+    for(let i=0;i<20&&!release;i++)await new Promise(resolve=>setImmediate(resolve));
     assert.ok(release);release({});
     await first;assert.equal(calls,1);assert.equal(c.starting,false);
 });

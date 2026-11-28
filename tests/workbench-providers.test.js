@@ -1,6 +1,7 @@
 import test, { afterEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { requestChannel, listChannelModels, testChannel } from '../lib/workbench/providers.js';
+import { requestChannel, requestMainDiscussion, listChannelModels, testChannel } from '../lib/workbench/providers.js';
+import { normalizeUsage } from '../lib/workbench/telemetry.js';
 
 const originalFetch = globalThis.fetch;
 const originalHost = globalThis.SillyTavern;
@@ -73,7 +74,7 @@ test('空凭据显式清空宿主 Custom 密钥，基础域名规范为 v1', asy
 
 test('SSE 跨 UTF-8/行边界解析并行工具参数分片、正文与最终 usage', async () => {
     host(); const seen = [];
-    globalThis.fetch = async () => sse([
+    globalThis.fetch = async (_, options) => { assert.deepEqual(JSON.parse(options.body).stream_options, { include_usage: true }); return sse([
         ': heartbeat\r\n\r\n',
         event(delta({ content: '准备归档。', tool_calls: [
             { index: 0, id: 'one', type: 'function', function: { name: 'edit_', arguments: '{"edits":[' } },
@@ -84,7 +85,7 @@ test('SSE 跨 UTF-8/行边界解析并行工具参数分片、正文与最终 us
         event(delta({}, 'tool_calls')),
         event({ choices: [], usage: { prompt_tokens: 40, completion_tokens: 30, prompt_tokens_details: { cached_tokens: 20 } } }),
         'data: [DONE]\r\n\r\n',
-    ]);
+    ]); };
     const result = await requestChannel(channel({ stream: true }), messages, { tools, onText: (piece, all) => seen.push([piece, all]) });
     assert.deepEqual(seen, [['准备归档。', '准备归档。']]);
     assert.deepEqual(result.toolCalls, [
@@ -93,6 +94,37 @@ test('SSE 跨 UTF-8/行边界解析并行工具参数分片、正文与最终 us
     ]);
     assert.equal(result.usage.prompt_tokens_details.cached_tokens, 20);
     assert.equal(result.finishReason, 'tool_calls');
+    assert.ok(result.timing.elapsedMs >= result.timing.responseHeadersMs);
+    assert.ok(result.timing.firstContentMs >= result.timing.responseHeadersMs);
+    assert.ok(result.timing.elapsedMs >= result.timing.firstContentMs);
+});
+
+test('main discussion retains Gemini native usage and Claude cumulative input/cache/output snapshots with local timings', async () => {
+    host();
+    const capture = { model: 'synthetic', generationSettings: { timeoutSec: 1 } };
+    const saved = source => ({ settings: { chat_completion_source: source }, macro: {}, runtime: { openai: {
+        createGenerationParameters: async () => ({ generate_data: { stream: true, model: 'synthetic' } }),
+    } } });
+    globalThis.fetch = async () => sse([
+        event({ candidates: [{ content: { parts: [{ text: '完整查询回复' }] } }] }),
+        event({ candidates: [{ finishReason: 'STOP' }], usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 20, thoughtsTokenCount: 10,
+            totalTokenCount: 130, cachedContentTokenCount: 70, ignoredSecret: 'do not retain' } }),
+    ]);
+    const gemini = await requestMainDiscussion(capture, saved('makersuite'), messages, {});
+    const usage = normalizeUsage(gemini.usage, { format: gemini.usageFormat });
+    assert.equal(gemini.usageFormat, 'gemini'); assert.equal(usage.inputTokens, 100); assert.equal(usage.cacheReadTokens, 70);
+    assert.equal(usage.reasoningTokens, 10); assert.equal(usage.totalTokens, 130); assert.equal(gemini.usage.ignoredSecret, undefined);
+    globalThis.fetch = async () => sse([
+        event({ type: 'message_start', message: { usage: { input_tokens: 100, cache_creation_input_tokens: 200, cache_read_input_tokens: 700, output_tokens: 1 } } }),
+        event({ type: 'content_block_delta', delta: { text: '完整规划' } }),
+        event({ type: 'message_delta', delta: {}, usage: { output_tokens: 5 } }),
+        event({ type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 10 } }),
+        event({ type: 'message_stop' }),
+    ]);
+    const claude = await requestMainDiscussion(capture, saved('claude'), messages, {});
+    assert.equal(claude.usageFormat, 'claude_messages'); assert.equal(claude.usage.output_tokens, 10);
+    assert.equal(normalizeUsage(claude.usage, { format: claude.usageFormat }).inputTokens, 1000);
+    assert.ok(claude.timing.firstContentMs !== null); assert.ok(claude.timing.elapsedMs >= claude.timing.firstContentMs);
 });
 
 test('断流即使先收到一个完整工具也拒绝整个响应；仅留完整调用供人工恢复', async () => {

@@ -279,3 +279,35 @@ test('unsealed draft recovery exposes thin saved facts and an explicit completio
         assert.doesNotMatch(prompt,/本批已持久化的草案摘要|operations:\[\],complete:true/);
     }
 });
+
+test('draft revision and selective reading schemas keep target identity out of editable arguments',()=>{
+    assert.equal(TOOLS.drafts.name,'read_drafts');assert.equal(TOOLS.drafts.parameters.additionalProperties,false);
+    assert.deepEqual(Object.keys(TOOLS.drafts.parameters.properties),['ids']);assert.match(TOOLS.drafts.description,/省略 ids 只返回摘要/);
+    const schema=TOOLS.revise.parameters,change=schema.properties.changes.items;
+    assert.equal(TOOLS.revise.name,'revise_drafts');assert.equal(schema.additionalProperties,false);
+    assert.deepEqual(schema.required,['revision','changes']);assert.equal(schema.properties.revision.minimum,0);
+    assert.equal(schema.properties.changes.minItems,0);assert.equal(change.additionalProperties,false);
+    assert.deepEqual(change.properties.action.enum,['patch','replace','metadata','discard']);
+    for(const key of ['target','kind','world','uid','avatar','field','before','after'])assert.equal(change.properties[key],undefined);
+    assert.equal(TOOLS.read.parameters.properties.length.maximum,100000);assert.equal(TOOLS.read.parameters.properties.offset.minimum,0);
+    assert.deepEqual(TOOLS.read.parameters.properties.fields.items.enum,['content','metadata']);
+    assert.equal(TOOLS.read.parameters.properties.versions.additionalProperties.type,'string');
+    assert.match(TOOLS.read.description,/unchanged/);assert.match(TOOLS.read.description,/nextOffset/);
+    assert.match(TOOLS.propose.parameters.properties.complete.description,/false.*继续工具轮/);
+});
+
+test('user-requested draft revision uses current versions and requires a new confirmation without replaying bodies',()=>{
+    const batch={id:'b',title:'待审批次',status:'review',sealedRevision:3,draftRevision:3,reply:{revision:3},items:[
+        {id:'draft-1',target:{id:'world:w:1'},title:'已暂存条目',action:'replace',reason:'原有目的',before:{content:'宿主原始全文'},after:{content:'当前草案全文'}},
+    ]};
+    const job={mode:'archive',scope:{worldNames:[]},firstFloor:0,lastFloor:50,batches:[batch],plan:[]},before=structuredClone(job);
+    const prompt=taskInstructions(job,settingsWithDefaults(),'revise','修改第一项的语气');
+    assert.match(prompt,/旧确认说明保留为历史.*新草案版本必须另写完整改动说明/);
+    assert.match(prompt,/read_drafts/);assert.match(prompt,/当前 after/);assert.match(prompt,/draftRevision/);
+    assert.match(prompt,/complete:false/);assert.match(prompt,/revision_conflict.*重读/);
+    assert.match(prompt,/revision_invalid.*全部未保存.*重新提交整组/);
+    assert.match(prompt,/discard 是撤销草案，不是删除宿主/);assert.match(prompt,/不要把草案修订错误交给 repair_patches/);
+    assert.match(prompt,/用户本轮要求：\n修改第一项的语气/);
+    assert.doesNotMatch(prompt,/宿主原始全文|当前草案全文|propose_changes\(\{operations:\[\],complete:true\}\)/);
+    assert.deepEqual(job,before);
+});

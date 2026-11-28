@@ -914,3 +914,39 @@ test('native finish tool failure cancels immediately but preserves queued explan
     releaseGate(); await rejected;
     assert.deepEqual(replies, ['本批已完整提交。']); assert.deepEqual(h.seen.cancelled, ['run-1']);
 });
+
+test('native per-round metadata reads never delay confirmation persistence and enrich final statistics exactly once', async t => {
+    const h = setup(t), capture = await h.capture(), reads = [], completions = [], activities = [];
+    let replySaved = false, completed = false;
+    h.agent.readModelTurn = input => { reads.push(copy(input)); return new Promise(resolve => { completions.push(resolve); }); };
+    const run = runWorkbench(capture, { messages: task, tools: [tool],
+        onTool: async () => ({ status: 'pending_review' }),
+        onToolRoundComplete: async () => ({ status: 'awaiting_reply', readyForReply: true }),
+        onReply: async () => { replySaved = true; }, onActivity: value => activities.push(value),
+    }).then(result => { completed = true; return result; });
+    await tick();
+    const event = h.seen.subscribers.get('run-1'), invoke = h.seen.callbacks.get(tool.name);
+    event({ seq: 1, type: 'model_call_attempt_started', payload: { invocationId: 'root', round: 1, attempt: 1 } });
+    event({ seq: 2, type: 'model_completed', payload: { invocationId: 'root', round: 1, toolCallCount: 1 } });
+    await invoke({ edits: [] }, { runId: 'run-1', callId: 'draft', signal: new AbortController().signal });
+    event({ seq: 3, type: 'tool_call_completed', payload: { invocationId: 'root', round: 1, callId: 'draft', name: tool.name, elapsedMs: 4 } });
+    event({ seq: 4, type: 'model_call_attempt_started', payload: { invocationId: 'root', round: 2, attempt: 1 } });
+    event({ seq: 5, type: 'model_completed', payload: { invocationId: 'root', round: 2, toolCallCount: 2 } });
+    event({ seq: 5, type: 'model_completed', payload: { invocationId: 'root', round: 2, toolCallCount: 2 } });
+    event({ seq: 6, type: 'workspace_file_written', payload: { invocationId: 'root', path: WORKBENCH_OUTPUT_PATH, mode: 'overwrite' } });
+    event({ seq: 7, type: 'tool_call_completed', payload: { invocationId: 'root', round: 2, callId: 'write', name: 'workspace.write_file', elapsedMs: 2 } });
+    event({ seq: 8, type: 'tool_call_completed', payload: { invocationId: 'root', round: 2, callId: 'finish', name: 'workspace.finish', elapsedMs: 1 } });
+    event({ seq: 9, type: 'run_completed', payload: {} });
+    await tick();
+    assert.equal(replySaved, true); assert.equal(completed, false); assert.equal(reads.length, 2);
+    assert.deepEqual(reads.map(value => [value.round, value.maxChars]), [[1, 1], [2, 1]]);
+    completions[0]({ provider: { format: 'claude_messages', usage: { prompt_tokens: 1000, completion_tokens: 20, total_tokens: 1020, prompt_tokens_details: { cached_tokens: 700 } } } });
+    completions[1]({ provider: { format: 'openai_responses', usage: { prompt_tokens: 1100, completion_tokens: 15, total_tokens: 1115, prompt_tokens_details: { cached_tokens: 800 } } } });
+    const result = await run;
+    assert.equal(result.stats.modelRequests, 2); assert.equal(result.stats.modelRounds, 2); assert.equal(result.stats.retries, 0);
+    assert.equal(result.stats.inputTokens, 2100); assert.equal(result.stats.outputTokens, 35); assert.equal(result.stats.cacheReadTokens, 1500);
+    assert.equal(result.stats.cacheWriteTokens, null); assert.equal(result.stats.reasoningTokens, null); assert.equal(result.stats.totalTokens, 2135);
+    assert.equal(result.stats.toolCalls, 3); assert.equal(result.stats.toolMs, 7); assert.equal(result.stats.usageSource, 'tt_model_turn');
+    assert.deepEqual(activities.at(-1).stats, result.stats); assert.equal(activities.at(-1).type, 'run_completed');
+    assert.equal(activities.filter(value => value.type === 'usage_updated').length, 2); assert.deepEqual(h.seen.cancelled, []);
+});

@@ -252,3 +252,50 @@ test('registered plan and later batch reuse the cutoff while edits within the so
     assert.equal(h.requests.length, calls); assert.match(h.c.job.error, /原文已变化/);
     await assert.rejects(h.c.verifySource(h.c.job), /原文已变化/);
 });
+
+test('author-note injection layout is frozen in the durable task seed without retaining live note text', async t => {
+    const h=fixture(t),key='2_floating_prompt',layout={position:1,depth:7,role:1};
+    h.runtime.script.extension_prompts[key]={...layout,value:'宿主作者注正文不应进入任务快照'};
+    h.options.selectedTargets[0].metadata.position=2;
+    const seed=await captureTaskContextSeed(h.options),first=await h.readRange({...h.options,taskContext:seed});
+    assert.deepEqual(seed.noteLayout,layout);
+    const id='note-layout-'+sequence;
+    await storage.putTaskContext(id,{version:1,scopeKey:h.scope.chatKey,context:first.taskContext});
+    h.runtime.script.extension_prompts[key]={position:0,depth:99,role:2,value:'后来修改的宿主作者注'};
+    const persisted=await storage.getTaskContext(id);
+    assert.deepEqual(persisted.context.noteLayout,layout);
+    assert.doesNotMatch(JSON.stringify(persisted),/宿主作者注正文|后来修改的宿主作者注/);
+    const resumed=await h.readRange({...h.options,taskContext:persisted.context});
+    const assembled=await assembleWorkbenchPrompt(resumed,[{role:'user',content:'继续已固定的注入布局'}]);
+    const extension=assembled.frozenRunInputSnapshot.promptInputs.extensionPrompts[key];
+    assert.deepEqual({position:extension.position,depth:extension.depth,role:extension.role},layout);
+    assert.match(extension.value,/已选世界书内容/);
+    assert.doesNotMatch(snapshotText(assembled.promptSnapshot),/宿主作者注正文|后来修改的宿主作者注/);
+});
+
+test('cleaned source projections reuse stable captures but invalidate on rules and raw changes hidden by cleaning', async t => {
+    const h=fixture(t),floor=2150;
+    h.chat[floor].mes='保留事实<scratch>首次被清洗掉的内容</scratch>保留结尾';
+    h.c.settings.cleanTags=['scratch'];await h.c.newJob();
+    const first=await h.c.captureFor(h.c.job,'discuss'),readCount=h.counters.ranges.length;
+    const repeated=await h.c.captureFor(h.c.job,'discuss');
+    assert.equal(repeated.promptMessages,first.promptMessages,'unchanged raw source and rules reuse the cleaned projection');
+    assert.equal(runtimeCapture(repeated).rawHistory,runtimeCapture(first).rawHistory,'unchanged history wrappers are reused too');
+    assert.notEqual(repeated.rawMessages,first.rawMessages,'raw source is freshly read for source validation');
+    assert.equal(h.counters.ranges.length,readCount+1);
+    const text=capture=>capture.promptMessages.find(message=>message.floor===floor).content;
+    assert.equal(text(repeated),'保留事实保留结尾');
+    h.c.settings.cleanTags=[];
+    const unfiltered=await h.c.captureFor(h.c.job,'discuss');
+    assert.notEqual(unfiltered.promptMessages,repeated.promptMessages);assert.match(text(unfiltered),/首次被清洗掉的内容/);
+    h.c.settings.cleanTags=['scratch'];const filteredAgain=await h.c.captureFor(h.c.job,'discuss');
+    let changedCapture;
+    h.c.api.captureWorkbenchContext=async options=>{changedCapture=await h.readRange(options);return changedCapture;};
+    h.chat[floor].mes='保留事实<scratch>仅被清洗部分发生了变化</scratch>保留结尾';
+    await assert.rejects(h.c.captureFor(h.c.job,'discuss'),/原文已变化/);
+    assert.notEqual(changedCapture.promptMessages,filteredAgain.promptMessages,'a raw edit must invalidate the projection even when cleaned output is unchanged');
+    assert.equal(text(changedCapture),text(filteredAgain));
+    assert.match(changedCapture.rawMessages.find(message=>message.floor===floor).content,/仅被清洗部分发生了变化/);
+    await assert.rejects(h.c.verifySource(h.c.job),/原文已变化/);
+    assert.equal(h.requests.length,0,'changed source is rejected before any model request');
+});
