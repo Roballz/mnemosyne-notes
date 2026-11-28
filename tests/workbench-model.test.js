@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { DEFAULT_SETTINGS, settingsWithDefaults, validateSettings, rangeFor, nextReminder, selectedIds, materialSelection, archivePhase, jobWorldNames, reconcileSavedReports, aggregateReport, reportMarkdown, validatePlan, taskInstructions, formalSections, TOOLS } from '../lib/workbench/model.js';
+import { DEFAULT_SETTINGS, settingsWithDefaults, validateSettings, rangeFor, nextReminder, selectedIds, materialSelection, archivePhase, jobWorldNames, reconcileSavedReports, aggregateReport, reportMarkdown, validatePlan, taskInstructions, formalSections, repairTargets, patchRepairPrompt, confirmationPrompt, TOOLS } from '../lib/workbench/model.js';
 import { diffText } from '../lib/workbench/diff-worker.js';
 
 function reconcileReport(report,items,outcomes){
@@ -172,4 +172,110 @@ test('only unique saved destinations count, with local skips, references, deleti
         ['仅正文提及',[]],['原目标已移除',[]],['仍缺另一去向',[b.target.id]],['同号歧义',[]],['部分匹配',[a.target.id]],['空去向',[]],['本批跳过',[]],
     ]);
     assert.equal(pending.savedReport,undefined);
+});
+
+test('repair tool schemas accept both correction contracts without granting target changes',()=>{
+    const schema=TOOLS.repair.parameters;
+    assert.equal(schema.additionalProperties,false);
+    const [patch,operation]=schema.properties.corrections.items.anyOf;
+    assert.deepEqual(patch.required,['id','oldText','newText']);assert.equal(patch.additionalProperties,false);
+    assert.deepEqual(operation.required,['id','operation']);assert.equal(operation.additionalProperties,false);
+    const fields=operation.properties.operation;
+    assert.equal(fields.additionalProperties,false);assert.deepEqual(fields.required,['action']);
+    assert.deepEqual(Object.keys(fields.properties),['action','content','metadata','edits']);
+    assert.equal(fields.properties.metadata.additionalProperties,false);
+    assert.equal(fields.properties.edits.items.additionalProperties,false);
+    for(const key of ['target','id','kind','world','uid','avatar','field'])assert.equal(fields.properties[key],undefined);
+});
+
+test('repair receipts and prompts expose only unresolved frozen targets and never replay success',()=>{
+    const repair={groups:[
+        {item:{target:{id:'world:w:1'},title:'待修甲',after:{content:'😀甲段与乙段'}},ranges:[{at:2,end:4,to:'已保留改文'}],
+            pending:[{id:'P1.1',oldText:'错误原句',newText:'拟改稿',code:'patch_not_found'}],remaining:[{content:'后续依赖不发出'}]},
+        {kind:'operation',item:{target:{id:'world:w:2'},title:'待修乙',after:{content:'冻结乙底稿'}},ranges:[],
+            pending:[{id:'P2.op',operation:{action:'replace',metadata:{depth:'bad'}},reason:'深度错误'}],remaining:[]},
+        {item:{target:{id:'world:w:3'},title:'已完成目标',after:{content:'不得重复的成功正文'}},ranges:[],pending:[],remaining:[]},
+    ]};
+    const original=structuredClone(repair),targets=repairTargets(repair);
+    assert.deepEqual(targets.map(t=>[t.kind,t.target]),[['patch','world:w:1'],['operation','world:w:2']]);
+    assert.deepEqual(targets[0].reserved,[[2,4]]);assert.equal(targets[0].source,'😀甲段与乙段');
+    assert.equal(targets[0].remaining,undefined);assert.equal(targets[0].ranges,undefined);
+    targets[0].patches[0].newText='被调用方改写';assert.deepEqual(repair,original);
+    const prompt=patchRepairPrompt(repair,'保留语气');
+    const serialized=JSON.parse(prompt.split('\n\n').find(line=>line.startsWith('[{')));
+    assert.deepEqual(serialized,repairTargets(repair));
+    assert.doesNotMatch(prompt,/不得重复的成功正文|已保留改文|后续依赖不发出/);
+    assert.match(prompt,/自动继续调用 repair_patches/);assert.match(prompt,/成功项.*不得重放/);
+    assert.match(prompt,/读取失败.*必须停止/);assert.match(prompt,/workspace\.write_file.*workspace\.finish/);
+    assert.match(prompt,/workspace_write_file.*workspace_finish/);assert.match(prompt,/同一轮调用 finish/);
+});
+
+test('confirmation retry is confined to its persisted batch and carries factual change details without bodies',()=>{
+    const body='不得重发的剧情全文'.repeat(100);
+    const job={requestPhase:'edit',firstFloor:10,lastFloor:90,failure:{message:'上一轮确认请求失败'},batches:[
+        {id:'old',status:'saved',title:'上批标题',items:[{target:{id:'world:w:old'},after:{content:'上批正文'}}]},
+        {id:'current',title:'当前批',explanation:'合并重复线索，保留现有认知差',report:{retained:[{key:'ongoing',reason:'仍在进行',into:['world:w:1']}]},items:[
+            {id:'a',target:{id:'world:w:1'},title:'线索',action:'replace',reason:'纠正时间\n合并重复',before:{content:body,metadata:{position:0}},after:{content:body+'变化',metadata:{position:4}}},
+            {id:'b',target:{id:'world:w:new'},title:'新增',action:'create',before:null,after:{content:'新条目全文',metadata:{comment:'新增'}}},
+            {id:'c',target:{id:'world:w:3'},title:'关闭',action:'delete',before:{content:'删除条目全文'},after:null},
+        ]},
+    ]};
+    const prompt=confirmationPrompt(job,{phase:'edit',batchId:'current',draftRevision:4,planRevision:2});
+    const data=JSON.parse(prompt.split('\n\n').find(line=>line.startsWith('{')));
+    assert.deepEqual(data.range,{firstFloor:10,lastFloor:90});assert.deepEqual(data.counts,{create:1,modify:1,delete:1});
+    assert.equal(data.status,'draft_pending_review');assert.equal(data.hostWritten,false);
+    assert.equal(data.draftRevision,4);assert.equal(data.planRevision,2);assert.equal(data.changes[0].reason,'纠正时间\n合并重复');
+    assert.deepEqual(data.changes[0].metadataFields,['position']);assert.equal(data.changes[0].beforeChars,body.length);
+    assert.equal(data.proposedReport.retained[0].key,'ongoing');assert.equal(data.previousError,'上一轮确认请求失败');
+    assert.doesNotMatch(prompt,/不得重发的剧情全文|上批正文|上批标题|新条目全文|删除条目全文/);
+    assert.match(prompt,/不再读取剧情/);assert.match(prompt,/待用户审核/);assert.match(prompt,/确认文件是必要结果/);
+    assert.throws(()=>confirmationPrompt(job,{batchId:'missing'}),/批次已不存在/);
+    job.batches[1].patchRepair={groups:[{pending:[{id:'P1.1'}]}]};
+    assert.throws(()=>confirmationPrompt(job,{batchId:'current'}),/仍有待修项目/);
+});
+
+test('plan confirmation cannot borrow pending draft content and edit duties retain automatic repair boundaries',()=>{
+    const job={mode:'archive',scope:{worldNames:[]},firstFloor:10,lastFloor:90,plan:[{title:'合成批次',targets:['S-001'],instructions:'整理一项'}],
+        planExplanation:'合成登记依据',batches:[{id:'future',title:'尚未执行',items:[{target:{id:'never'},after:{content:'不应被当成已登记草案'}}]}]};
+    const data=JSON.parse(confirmationPrompt(job,{phase:'plan',planRevision:3}).split('\n\n').find(line=>line.startsWith('{')));
+    assert.equal(data.batchId,undefined);assert.equal(data.changes,undefined);assert.equal(data.status,'plan_registered');
+    assert.deepEqual(data.plan,job.plan);assert.equal(data.hostWritten,false);
+    const settings=settingsWithDefaults({duties:{common:'用户自定职责',archive:'用户归档职责'},tasks:{archiveBatch:'用户执行规则'}});
+    const prompt=taskInstructions(job,settings,'edit');
+    assert.match(prompt,/用户执行规则/);assert.match(prompt,/普通编辑轮也可使用提供的修补工具/);
+    assert.match(prompt,/身份或权限错误.*读取失败.*必须停止/);
+    assert.equal(settings.duties.common,'用户自定职责');assert.equal(settings.duties.archive,'用户归档职责');
+});
+
+test('unsealed draft recovery exposes thin saved facts and an explicit completion-only proposal',()=>{
+    const schema=TOOLS.propose.parameters;
+    assert.equal(schema.properties.complete.type,'boolean');assert.ok(!schema.required.includes('complete'));
+    assert.equal(schema.properties.operations.minItems,0);
+    assert.match(schema.properties.operations.description,/空数组.*complete:true.*已有草案.*没有待修项/);
+    const batch={id:'current',title:'合成本批',status:'review',explanation:'保留有效事实，等待补齐剩余目标',
+        report:{retained:[{key:'ongoing',reason:'本批尚未完成',into:['world:w:1']}]},items:[
+            {target:{id:'world:w:1'},title:'已暂存甲',action:'replace',reason:'纠正原有时间',
+                before:{content:'不能重发的旧全文'},after:{content:'不能重发的新全文'}},
+            {target:{id:'world:w:new'},title:'已暂存乙',action:'create',before:null,after:{content:'不能重发的新增全文'}},
+        ]};
+    const job={mode:'archive',scope:{worldNames:[]},firstFloor:10,lastFloor:90,plan:[],batches:[batch]},original=structuredClone(job);
+    const marker='本批已持久化的草案摘要：\n';
+    for(const mode of ['archive','free']){
+        const prompt=taskInstructions({...job,mode},settingsWithDefaults(),'edit'),
+            data=JSON.parse(prompt.split('\n\n').find(part=>part.startsWith(marker)).slice(marker.length));
+        assert.deepEqual(data,{items:[
+            {target:'world:w:1',title:'已暂存甲',action:'replace',reason:'纠正原有时间'},
+            {target:'world:w:new',title:'已暂存乙',action:'create',reason:''},
+        ],explanation:batch.explanation,report:{cleared:[],retained:batch.report.retained,closed:[]}});
+        assert.doesNotMatch(prompt,/不能重发的/);assert.match(prompt,/不得向 propose_changes 重交其中的成功目标/);
+        assert.match(prompt,/propose_changes\(\{operations:\[\],complete:true\}\)/);
+        assert.match(prompt,/没有任何待修项/);assert.match(prompt,/下一轮写完整确认文件并同轮调用 finish/);
+        assert.match(prompt,/固定正文范围：10–90楼/);
+    }
+    assert.deepEqual(job,original,'recovery prompting must not alter persisted drafts or report');
+    for(const phase of ['discuss','plan','batchChat'])assert.doesNotMatch(taskInstructions(job,settingsWithDefaults(),phase),/本批已持久化的草案摘要|operations:\[\],complete:true/);
+    for(const change of [{sealedRevision:0},{sealedRevision:3},{items:[]}]){
+        const prompt=taskInstructions({...job,batches:[{...batch,...change}]},settingsWithDefaults(),'edit');
+        assert.doesNotMatch(prompt,/本批已持久化的草案摘要|operations:\[\],complete:true/);
+    }
 });

@@ -40,7 +40,7 @@ function fixture(initial={}) {
         captureScope:async()=>copy(scope),
         listTargets:async selectedScope=>{reads.push([...selectedScope.worldNames]);return {targets:catalog.filter(t=>t.kind!=='world'||selectedScope.worldNames.includes(t.world)),worlds:selectedScope.worldNames.map(name=>({name}))};},
         prepareOperations:(operations,options)=>prepareOperations(operations,{...options,adapter}),
-    },latestFloor:async()=>5,listPresets:async()=>[],captureHistory:async()=>({available:false}),getDefaultPreset:async()=>'',
+    },latestFloor:async()=>5,listPresets:async()=>[],captureTaskContextSeed:async()=>null,captureHistory:async()=>({available:false}),getDefaultPreset:async()=>'',
     captureWorkbenchContext:async options=>{captures.push(copy(options));return {rawMessages:[]};}});
     c.verifySource=async()=>{};
     return {c,scope,user,a,hidden,global,catalog,settings,jobs,reads,writes,captures,adapter,get targetReads(){return targetReads;}};

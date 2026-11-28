@@ -21,7 +21,7 @@ function setup(){
         },
         targets:{captureScope:async()=>scope,listTargets:async()=>({targets,worlds:[{name:'合成世界'}]}),readTarget:async()=>state('当前新版本'),
             prepareOperations:async ops=>ops.map((op,i)=>({id:'item-'+i,target:typeof op.target==='string'?targets.find(t=>t.id===op.target)||{id:op.target}:op.target,title:'合成条目',action:op.action,before:state('旧内容'),after:op.action==='delete'?null:state(op.content||'新内容')}))},
-        latestFloor:async()=>250,listPresets:async()=>[],
+        latestFloor:async()=>250,listPresets:async()=>[],captureTaskContextSeed:async()=>null,
     };
     const c=new WorkbenchController(api);Object.assign(c,{scope,settings:settingsWithDefaults(),state:{mode:'archive',archivedFloor:100},targets,worlds:[],selected:new Set(targets.map(t=>t.id)),lastFloor:250});
     c.captureTargets=targets;c.captureAllowed=new Set(targets.map(t=>t.id));
@@ -218,7 +218,8 @@ test('multiple proposal calls get unique item ids; created refs use journal UIDs
     api.targets.prepareOperations=async ops=>ops.map(op=>({id:'item-0',target:{id:'world:w:new:0',kind:'world',world:'合成世界'},title:op.content,action:'create',before:null,after:state(op.content)}));
     const a=await c.onTool(job,'edit','propose_changes',{operations:[{action:'create',target:{kind:'world',world:'合成世界'},content:'S-010 合成甲'}],report:{cleared:[{key:'demo-a',into:['S-010']}]}});
     const b=await c.onTool(job,'edit','propose_changes',{operations:[{action:'create',target:{kind:'world',world:'合成世界'},content:'S-011 合成乙'}],report:{cleared:[{key:'demo-b',into:['S-011']}]}});
-    assert.notEqual(a.items[0].id,b.items[0].id);assert.notEqual(a.items[0].target,b.items[0].target);
+    assert.equal(b.items.length,2);assert.deepEqual(b.items[0],a.items[0]);
+    assert.notEqual(a.items[0].id,b.items[1].id);assert.notEqual(a.items[0].target,b.items[1].target);
     api.storage.saveBatch=async options=>({complete:true,outcomes:options.items.map((item,i)=>({itemId:item.id,status:'applied',target:{...item.target,uid:i+10,id:'world:w:'+(i+10)}}))});
     await c.saveReviewed(c.currentBatch().items);
     assert.deepEqual(job.batches[0].items.map(i=>i.target.id),['world:w:10','world:w:11']);
@@ -420,10 +421,10 @@ test('archive discusses, registers an approved revision, and takes direction bet
     const toolNames=o=>o.tools.map(t=>t.name);
     c.api.runWorkbench=async(_,o)=>{
         assert.deepEqual(toolNames(o),[]);assert.equal(o.plainReply,true);
-        await assert.rejects(o.onTool('plan_archive',plan),/采用方案/);
         return {text:'合成初稿：按人物分组。'};
     };
     await c.send('整理档案');assert.equal(c.job.status,'discussion');assert.deepEqual(c.job.batches,[]);
+    await assert.rejects(c.onTool(c.job,'discuss','plan_archive',plan),/采用方案/);
     c.api.runWorkbench=async(_,o)=>{
         assert.deepEqual(toolNames(o),[]);assert.equal(o.plainReply,true);
         return {text:'合成修订：按时间分为早、晚两批。'};
@@ -462,6 +463,19 @@ test('archive discusses, registers an approved revision, and takes direction bet
         assert.match(o.messages.at(-1).content,/本批目标：P-002、R-003/);return {text:'测试结束'};
     };
     await c.send('继续下一批');assert.equal(saved.length,1);
+});
+
+test('a caught hard tool rejection cannot be hidden by a later normal adapter response',async()=>{
+    const {c,saved}=setup();
+    c.captureFor=async()=>({});
+    c.api.runWorkbench=async(_,options)=>{
+        await assert.rejects(options.onTool('plan_archive',plan),/采用方案/);
+        return {text:'不应成为成功确认的回复'};
+    };
+    await c.send('先讨论');
+    assert.equal(c.job.status,'interrupted');assert.match(c.job.error,/采用方案/);
+    assert.deepEqual(c.job.plan,[]);assert.equal(c.job.pendingReply,undefined);assert.equal(saved.length,0);
+    assert.equal(c.job.messages.some(message=>message.role==='assistant'&&!message.incomplete&&message.content),false);
 });
 
 test('opening or resuming a v0.2.6 archive repairs two saved reports before continuing its third review',async()=>{
@@ -528,19 +542,25 @@ test('archive retries send only unresolved edits and their exact target base acr
     c.api.getDefaultPreset=async()=>({});
     c.api.captureHistory=async()=>{historyCalls.push(1);return {text:'仅首次发送的历史',coverage:{complete:true}};};
     c.api.captureWorkbenchContext=async options=>{originalCaptures.push(options);return {rawMessages:options.discussionOnly?[]:[{content:'仅首次发送的正文'}]};};
-    let response;
+    let response,firstReceipt;
     c.api.runWorkbench=async(_,opts)=>{
         requests.push(opts);
-        try{return await response(opts);}catch(error){throw runFailure(error,'tool',{toolName:opts.tools.at(-1).name});}
+        try{return await response(opts);}catch(error){
+            if(error.failure||error.name==='AbortError')throw error;
+            throw runFailure(error,'tool',{toolName:opts.tools.at(-1)?.name});
+        }
     };
     response=async opts=>{
-        await opts.onTool('propose_changes',{operations:[
+        firstReceipt=await opts.onTool('propose_changes',{operations:[
             op([{oldText:'甲段',newText:'修订甲段'}]),
             op([{oldText:'重名',newText:'乙改稿'},{oldText:'尾段',newText:'已保留尾段'},{oldText:'笔误',newText:'丙改稿'}]),
             op([{oldText:'乙改稿',newText:'乙定稿'}]),
             createFormal('已成功的独立草案'),
         ],report});
-        return {text:'请审核'};
+        assert.equal(firstReceipt.status,'repair_required');
+        const complete=await opts.onToolRoundComplete({round:1,calls:[{id:'initial',name:'propose_changes'}],results:[{id:'initial',name:'propose_changes',value:firstReceipt}]});
+        assert.equal(complete.readyForReply,false);
+        return {text:''};
     };
     await c.send('',{execute:true});
     const batch=c.currentBatch(),created=batch.items[0],group=batch.patchRepair.groups[0];
@@ -548,9 +568,9 @@ test('archive retries send only unresolved edits and their exact target base acr
     assert.deepEqual(group.pending.map(e=>e.reason),['原文有多处匹配','原文未命中']);
     assert.equal(jobs.get(job.id).batches[0].items[0].id,created.id);
     assert.equal(group.ranges.length,1);assert.equal(group.remaining.length,1);
-    assert.equal(job.failure.patches[0].oldText,'重名');assert.equal(job.failure.patches[0].newText,'乙改稿');
+    assert.equal(job.failure,undefined);assert.equal(firstReceipt.repair[0].patches[0].oldText,'重名');assert.equal(firstReceipt.repair[0].patches[0].newText,'乙改稿');
     assert.equal(saved.length,0);
-    await assert.rejects(c.saveReviewed(batch.items),/待修/);
+    await assert.rejects(c.saveReviewed(batch.items),/待修|完整改动说明/);
     const [a,b]=group.pending.map(e=>e.id);
     await c.resume(job.id);
     response=async opts=>{
@@ -558,10 +578,12 @@ test('archive retries send only unresolved edits and their exact target base acr
         const prompt=opts.messages.map(m=>m.content).join('\n');
         assert.match(prompt,/修订甲段/);assert.match(prompt,/乙改稿/);assert.match(prompt,/补充说明/);
         assert.doesNotMatch(prompt,/已成功的独立草案|已保留尾段|仅首次发送|本批记录/);
-        await opts.onTool('repair_patches',{corrections:[
+        const receipt=await opts.onTool('repair_patches',{corrections:[
             {id:a,oldText:'S-1 重名',newText:'S-1 乙改稿'},
             {id:b,oldText:'尾段',newText:'错误覆盖'},
         ]});
+        assert.equal(receipt.status,'repair_required');assert.deepEqual(receipt.remaining,[b]);
+        return {text:''};
     };
     await c.send('补充说明',{retry:true});
     const partial=c.currentBatch().patchRepair.groups[0];
@@ -574,22 +596,39 @@ test('archive retries send only unresolved edits and their exact target base acr
     assert.match(c.job.error,/编号未知/);assert.deepEqual(c.currentBatch().patchRepair.groups[0],partial);
     response=async opts=>{
         assert.doesNotMatch(opts.messages.at(-1).content,/乙改稿/);
-        await opts.onTool('repair_patches',{corrections:[{id:b,oldText:'S-2 重名',newText:'S-2 丙改稿'}]});
+        const receipt=await opts.onTool('repair_patches',{corrections:[{id:b,oldText:'S-2 重名',newText:'S-2 丙改稿'}]});
+        assert.equal(receipt.status,'pending_review');assert.equal(receipt.items.length,2);
+        await opts.onToolRoundComplete({round:1,calls:[{id:'final-repair',name:'repair_patches'}],results:[{id:'final-repair',name:'repair_patches',value:receipt}]});
         throw runFailure(Error('工具成功后的回复中断'),'model');
     };
     await c.send('',{retry:true});
-    const complete=c.currentBatch();assert.equal(complete.patchRepair,undefined);assert.equal(c.job.failure,undefined);
-    assert.equal(c.job.status,'review');assert.equal(complete.items.length,2);
+    const complete=c.currentBatch();assert.equal(complete.patchRepair,undefined);
+    assert.equal(c.job.status,'interrupted');assert.equal(complete.items.length,2);
+    assert.equal(c.job.pendingReply.batchId,complete.id);assert.equal(c.job.pendingReply.draftRevision,complete.draftRevision);
+    assert.equal(c.canReview(),false);await assert.rejects(c.saveReviewed(complete.items),/完整改动说明/);
     assert.equal(complete.items[1].before.content,base);assert.equal(complete.items[1].after.content,'修订甲段\nS-1 乙定稿\nS-2 丙改稿\n已保留尾段');
     assert.deepEqual(complete.items[0],created);assert.deepEqual(complete.report.cleared,report.cleared);
-    assert.equal(originalCaptures.filter(o=>o.discussionOnly).length,3);assert.equal(historyCalls.length,1);
-    assert.equal(saved.length,0);await c.saveReviewed(complete.items);assert.equal(saved.length,1);
+    const persistedItems=structuredClone(complete.items),draftRevision=complete.draftRevision;
+    response=async opts=>{
+        assert.equal(opts.replyOnly,true);assert.deepEqual(opts.tools,[]);
+        assert.doesNotMatch(opts.messages.at(-1).content,/仅首次发送的正文|已保留尾段/);
+        const text='本批修改原有条目一项、新增条目一项。草案已暂存，尚未写入世界书，请审核。';
+        await opts.onReply({text,path:'output/mnemosyne-workbench.md',signal:opts.signal,round:1});
+        assert.equal(c.canReview(),true);
+        return {text};
+    };
+    await c.send('',{retry:true});
+    assert.equal(c.job.status,'review');assert.equal(c.job.pendingReply,undefined);assert.equal(c.job.failure,undefined);
+    assert.deepEqual(c.currentBatch().items,persistedItems);assert.equal(c.currentBatch().draftRevision,draftRevision);
+    assert.equal(originalCaptures.filter(o=>o.discussionOnly).length,4);assert.equal(historyCalls.length,1);
+    assert.equal(saved.length,0);await c.saveReviewed(c.currentBatch().items);assert.equal(saved.length,1);
 });
 
 test('a repair checkpoint survives failed persistence, abort and a change of target permissions',async()=>{
     const {c,job,jobs}=await preparedArchive(),target=c.targets[0];
-    await assert.rejects(c.onTool(job,'edit','propose_changes',{operations:[{action:'patch',target:target.id,
-        edits:[{oldText:'错字',newText:'改稿'}]}]}),/待修/);
+    const receipt=await c.onTool(job,'edit','propose_changes',{operations:[{action:'patch',target:target.id,
+        edits:[{oldText:'错字',newText:'改稿'}]}]});
+    assert.equal(receipt.status,'repair_required');
     const before=structuredClone(c.currentBatch()),id=before.patchRepair.groups[0].pending[0].id;
     const corrections=[{id,oldText:target.content,newText:'改稿'}];
     const invalid=new AbortController();invalid.abort();
@@ -606,17 +645,67 @@ test('repairs may arrive in several calls and later operations keep their origin
     const two={...one,id:'world:w:2',uid:2};
     c.captureTargets=[one,two];c.captureAllowed=new Set([one.id,two.id]);
     const op=(target,oldText,newText)=>({target,action:'patch',edits:[{oldText,newText}]});
-    await assert.rejects(c.onTool(job,'edit','propose_changes',{operations:[
+    const initial=await c.onTool(job,'edit','propose_changes',{operations:[
         op(one.id,'旧错','第一步'),op(two.id,'缺字','独立条目'),op(one.id,'晚一步的错字','第二步'),
-    ]}),/待修/);
+    ]});
+    assert.equal(initial.status,'repair_required');
     const [a,b]=c.currentBatch().patchRepair.groups.map(g=>g.pending[0].id);
     const repair=(id,oldText,newText)=>c.onTool(job,'repair','repair_patches',{corrections:[{id,oldText,newText}]});
-    assert.deepEqual(await repair(b,two.content,'独立条目'),{status:'pending_patches',remaining:[a]});
-    await assert.rejects(repair(a,one.content,'第一步'),/待修/);
+    const independent=await repair(b,two.content,'独立条目');
+    assert.equal(independent.status,'repair_required');assert.deepEqual(independent.remaining,[a]);assert.equal(independent.items.length,1);
+    const dependency=await repair(a,one.content,'第一步');assert.equal(dependency.status,'repair_required');
     const [later]=c.currentBatch().patchRepair.groups;
     assert.notEqual(later.pending[0].id,a);assert.equal(later.item.after.content,'第一步');
     await repair(later.pending[0].id,'第一步','第二步');
     assert.equal(c.currentBatch().patchRepair,undefined);
     assert.deepEqual(c.currentBatch().items.map(i=>[i.target.id,i.before.content,i.after.content]),
         [[two.id,two.content,'独立条目'],[one.id,one.content,'第二步']]);
+});
+
+test('automatic repair is bounded per pending item in archive and free mode while successful drafts stay intact',async t=>{
+    for(const mode of ['archive','free'])await t.test(mode,async()=>{
+        const env=setup(),{c,api,saved}=env;
+        c.state.mode=mode;api.targets.prepareOperations=prepareWithHostTemplate;
+        const job=await c.newJob();
+        if(mode==='archive')await c.onTool(job,'plan','plan_archive',{batches:[plan.batches[0]]});
+        c.captureFor=async()=>{c.captureTargets=c.targets;c.captureAllowed=new Set(c.targets.map(target=>target.id));return {};};
+        const target=c.targets[0];let requests=0,pendingId,successful;
+        const correction=good=>mode==='archive'
+            ?{id:pendingId,oldText:good?target.content:'仍不存在',newText:'修正完成'}
+            :{id:pendingId,operation:{action:'replace',content:'修正完成',metadata:{depth:good?5:'仍不合法'}}};
+        c.api.runWorkbench=async(_,options)=>{
+            requests++;assert.ok(options.tools.some(tool=>tool.name==='repair_patches'));
+            const invalid=mode==='archive'
+                ?{action:'patch',target:target.id,edits:[{oldText:'错误原句',newText:'拟改正文'}]}
+                :{action:'replace',target:target.id,content:'拟改正文',metadata:{depth:'非法值'}};
+            const first=await options.onTool('propose_changes',{operations:[createFormal('独立成功草案'),invalid]});
+            assert.equal(first.status,'repair_required');pendingId=first.remaining[0];
+            successful=structuredClone(c.currentBatch().items[0]);
+            for(let attempt=1;attempt<=2;attempt++){
+                const receipt=await options.onTool('repair_patches',{corrections:[correction(false)]});
+                assert.equal(receipt.status,attempt===1?'repair_required':'blocked');
+                assert.equal(receipt.attemptsRemaining[pendingId],2-attempt);
+                assert.deepEqual(c.currentBatch().items,[successful]);
+            }
+            return {text:''};
+        };
+        await c.send('',{execute:true});
+        assert.equal(requests,1);assert.equal(job.status,'interrupted');assert.equal(c.canReview(),false);
+        assert.equal(c.currentBatch().patchRepair.blocked,true);assert.equal(c.currentBatch().patchRepair.attempts[pendingId],2);
+        assert.equal(job.pendingReply,undefined);assert.equal(saved.length,0);
+        await assert.rejects(c.onTool(job,'repair','repair_patches',{corrections:[correction(true)]}),/上限/);
+        c.api.runWorkbench=async(_,options)=>{
+            requests++;assert.deepEqual(options.tools.map(tool=>tool.name),['repair_patches']);
+            const receipt=await options.onTool('repair_patches',{corrections:[correction(true)]});
+            assert.equal(receipt.status,'pending_review');assert.equal(receipt.items.length,2);
+            await options.onToolRoundComplete({round:1,calls:[{id:'fixed',name:'repair_patches'}],results:[{id:'fixed',name:'repair_patches',value:receipt}]});
+            const text='已准备新增一项及修改一项，草案待审核。';
+            await options.onReply({text,path:'output/mnemosyne-workbench.md',signal:options.signal,round:2});
+            return {text};
+        };
+        await c.send('核对后继续修这一处',{retry:true});
+        assert.equal(requests,2);assert.equal(c.job.status,'review');assert.equal(c.canReview(),true);
+        assert.equal(c.currentBatch().patchRepair,undefined);assert.deepEqual(c.currentBatch().items[0],successful);
+        assert.equal(c.currentBatch().items[1].after.content,'修正完成');assert.equal(saved.length,0);
+    });
 });

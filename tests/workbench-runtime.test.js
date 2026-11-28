@@ -1,9 +1,9 @@
 import test from 'node:test';
 import { WorkbenchController } from '../lib/workbench/controller.js';
 import assert from 'node:assert/strict';
-import { captureWorkbenchContext, assembleWorkbenchPrompt, runtimeCapture, targetMaterial } from '../lib/workbench/context.js';
+import { captureWorkbenchContext, captureTaskContextSeed, assembleWorkbenchPrompt, runtimeCapture, targetMaterial } from '../lib/workbench/context.js';
 import { runWorkbench, cancelWorkbenchRun, readWorkbenchRunLog } from '../lib/workbench/llm.js';
-import { listPresets, promptSettings, normalizeGenerationSettings, prepareNativeProfile, snapshotText } from '../lib/workbench/tt.js';
+import { listPresets, promptSettings, normalizeGenerationSettings, prepareNativeProfile, snapshotText, WORKBENCH_OUTPUT_PATH } from '../lib/workbench/tt.js';
 import { settingsWithDefaults } from '../lib/workbench/model.js';
 
 const copy = value => structuredClone(value);
@@ -116,12 +116,14 @@ test('filtered controller captures read once and source validation still detects
     h.chat[0].mes = '保留<sxrp>旧隐藏正文</sxrp>';
     const reader = { sync: async () => h.chat.length, read: async (first, end) => { reads.push([first, end]);return h.chat.slice(first, end); } };
     const c = new WorkbenchController({
+        captureTaskContextSeed: options => captureTaskContextSeed({ ...options, runtime: h.runtime }),
+        storage: { putTaskContext: async () => {}, putJob: async () => {} },
         targets: { captureScope: async () => h.scope, listTargets: async () => ({ targets, worlds: [] }) },
         getDefaultPreset: () => '',
         captureWorkbenchContext: options => captureWorkbenchContext({ ...options, runtime: h.runtime, reader }),
     });
     c.settings = settingsWithDefaults({ cleanTags: ['<sxrp>'] });
-    c.job = { mode: 'archive', manualArchive: true, scope: h.scope, firstFloor: 0, lastFloor: 1, selectedTargetIds: targets.map(t => t.id), batches: [] };
+    c.job = { id: 'filtered-capture', mode: 'archive', manualArchive: true, scope: h.scope, firstFloor: 0, lastFloor: 1, selectedTargetIds: targets.map(t => t.id), batches: [] };
     const capture = await c.preview();
     assert.deepEqual(reads, [[0, 2]]);assert.equal(capture.promptMessages[0].content, '保留');
     assert.deepEqual(c.job.config.cleanTags, ['<sxrp>']);
@@ -189,12 +191,14 @@ test('mid-chat archive preview reads only the inclusive range from a windowed ch
         return h.chat;
     } };
     const c = new WorkbenchController({
+        captureTaskContextSeed: options => captureTaskContextSeed({ ...options, runtime: h.runtime }),
+        storage: { putTaskContext: async () => {}, putJob: async () => {} },
         targets: { captureScope: async () => h.scope, listTargets: async () => ({ targets, worlds: [] }) },
         getDefaultPreset: () => '',
         captureWorkbenchContext: options => captureWorkbenchContext({ ...options, runtime: h.runtime, reader }),
     });
     c.settings = settingsWithDefaults();
-    c.job = { mode: 'archive', manualArchive: true, scope: h.scope, firstFloor: 1034, lastFloor: 1035,
+    c.job = { id: 'windowed-capture', mode: 'archive', manualArchive: true, scope: h.scope, firstFloor: 1034, lastFloor: 1035,
         selectedTargetIds: targets.map(t => t.id), batches: [] };
     const capture = await c.preview();
     const prompt = snapshotText((await assembleWorkbenchPrompt(capture, task)).promptSnapshot);
@@ -229,11 +233,13 @@ test('manual archive sends verified prefix summaries before the requested floors
     t.after(() => { delete globalThis.STMnemosyne; });
     const reader = { sync: async () => h.chat.length, read: async (first, end) => { reads.push([first,end]); return h.chat.slice(first,end); } };
     const c = new WorkbenchController({
+        captureTaskContextSeed: options => captureTaskContextSeed({ ...options, runtime: h.runtime }),
+        storage: { putTaskContext: async () => {}, putJob: async () => {} },
         targets: { captureScope: async () => h.scope, listTargets: async () => ({targets}) },
         captureWorkbenchContext: options => captureWorkbenchContext({...options, runtime: h.runtime, reader}),
     });
     c.settings = settingsWithDefaults();
-    c.job = { mode: 'archive', manualArchive: true, scope: h.scope, firstFloor, lastFloor, selectedTargetIds: [], batches: [] };
+    c.job = { id: 'history-capture', mode: 'archive', manualArchive: true, scope: h.scope, firstFloor, lastFloor, selectedTargetIds: [], batches: [] };
     const capture = await c.captureFor(c.job, 'discuss');
     const prompt = snapshotText((await assembleWorkbenchPrompt(capture, task)).promptSnapshot);
     assert.deepEqual(calls,[2015]); assert.deepEqual(reads,[[2015,2116]]);
@@ -371,9 +377,10 @@ test('wrong chat and incomplete raw range fail closed; independent context never
 test('native workbench profile supports direct background runs with draft-only tools and no delegation', async t => {
     const h = setup(t);
     const id = await prepareNativeProfile(h.agent, [tool], 'duties');
-    assert.equal(await prepareNativeProfile(h.agent, [tool], 'changed duties'), id);
+    assert.equal(await prepareNativeProfile(h.agent, [tool], 'duties'), id);
+    assert.notEqual(await prepareNativeProfile(h.agent, [tool], 'changed duties'), id);
     assert.equal(h.seen.registrations.length, 1);
-    assert.equal(h.seen.profiles.length, 1);
+    assert.equal(h.seen.profiles.length, 2);
     assert.deepEqual(h.seen.registrations[0].contexts, ['chat']);
     const profile = h.seen.profiles[0];
     assert.equal(profile.run.presentation, 'background');
@@ -646,4 +653,264 @@ test('plan registration uses the discussion and never reads the selected story r
     const result=await assembleWorkbenchPrompt(capture,[{role:'assistant',content:'商定的第二批'},{role:'user',content:'开始整理'}]);
     const text=snapshotText(result.promptSnapshot);assert.match(text,/商定的第二批/);
     assert.doesNotMatch(text,/正文\n<endTime>|世界事实|早先完整总结/);
+});
+
+const toolTurn = (toolCalls, usage) => ({ text: '', toolCalls, finishReason: 'tool_calls', usage });
+const replyCalls = (text, finish = true) => [
+    { id: 'reply-write', name: 'workspace_write_file', arguments: { path: WORKBENCH_OUTPUT_PATH, content: text } },
+    ...(finish ? [{ id: 'reply-finish', name: 'workspace_finish', arguments: { reason: '等待用户审核' } }] : []),
+];
+
+test('provider drains all business calls and awaits the model-authored reply before completing in two rounds', async t => {
+    const h = setup(t), capture = await h.capture({ sourceId: 'own', channel: { model: 'synthetic-model' } });
+    const requests = [], saved = [], calls = []; let releaseReply, finished = false;
+    const text = '修改 S-001 的时间描述，新增 P-002。两条草案均待审核，尚未写入世界书。';
+    const run = runWorkbench(capture, { messages: task, tools: [tool],
+        onTool: async (_, args) => { calls.push(args.target); return { status: 'pending_review' }; },
+        onToolRoundComplete: async info => {
+            if (info.results.length) assert.deepEqual(info.results.map(result => result.id), ['one', 'two']);
+            assert.deepEqual(calls, ['S-001', 'P-002']);
+            return { status: 'pending_review', readyForReply: true };
+        },
+        onReply: async info => { saved.push(info); await new Promise(resolve => { releaseReply = resolve; }); },
+        requestChannel: async (_, messages, options) => {
+            requests.push({ messages: copy(messages), names: options.tools.map(value => value.name) });
+            return requests.length === 1 ? toolTurn(['S-001', 'P-002'].map((target, index) => ({ id: index ? 'two' : 'one', name: tool.name, arguments: { target } })), { prompt_tokens: 100, completion_tokens: 30 })
+                : toolTurn(replyCalls(text), { prompt_tokens: 150, completion_tokens: 20 });
+        },
+    }).then(result => { finished = true; return result; });
+    await tick();
+    assert.equal(finished, false); assert.equal(saved.length, 1); assert.equal(requests.length, 2);
+    assert.equal(saved[0].text, text); assert.equal(saved[0].path, WORKBENCH_OUTPUT_PATH);
+    assert.deepEqual(requests[0].names, requests[1].names);
+    releaseReply(); const result = await run;
+    assert.equal(result.text, text); assert.equal(result.usage.prompt_tokens, 250); assert.equal(result.usage.completion_tokens, 50);
+    assert.equal(requests.length, 2);
+});
+
+test('provider does not buy a third confirmation round when the complete saved file omits finish', async t => {
+    const h = setup(t), capture = await h.capture({ sourceId: 'own', channel: { model: 'synthetic-model' } });
+    let requests = 0; const saved = [];
+    const result = await runWorkbench(capture, { messages: task, tools: [tool],
+        onTool: async () => ({ status: 'planned' }),
+        onToolRoundComplete: async () => ({ status: 'planned', readyForReply: true }),
+        onReply: async info => { saved.push(info.text); },
+        requestChannel: async () => ++requests === 1 ? toolTurn([{ id: 'plan', name: tool.name, arguments: {} }]) : toolTurn(replyCalls('已登记商定的两批计划，等待开始第一批。', false)),
+    });
+    assert.equal(requests, 2); assert.deepEqual(saved, [result.text]); assert.match(result.text, /两批计划/);
+});
+
+test('structured repair receipts continue only the failed work before the reply phase', async t => {
+    const h = setup(t), capture = await h.capture({ sourceId: 'own', channel: { model: 'synthetic-model' } });
+    const repair = { ...tool, name: 'repair_patches' }, calls = []; let requests = 0;
+    const result = await runWorkbench(capture, { messages: task, tools: [tool, repair],
+        onTool: async (name, args) => {
+            calls.push([name, args]);
+            return name === tool.name ? { status: 'repair_required', pending: ['patch-2'], saved: ['patch-1'] } : { status: 'pending_review' };
+        },
+        onToolRoundComplete: async info => ({ status: info.results.at(-1)?.value.status ?? 'pending_review', readyForReply: calls.length === 2 }),
+        onReply: async info => { assert.equal(info.text, '保留已成功的第一处修改，只修补了第二处定位。'); },
+        requestChannel: async () => {
+            requests++;
+            if (requests === 1) return toolTurn([{ id: 'initial', name: tool.name, arguments: { edits: ['patch-1', 'patch-2'] } }]);
+            if (requests === 2) return toolTurn([{ id: 'repair', name: repair.name, arguments: { corrections: ['patch-2'] } }]);
+            return toolTurn(replyCalls('保留已成功的第一处修改，只修补了第二处定位。'));
+        },
+    });
+    assert.equal(requests, 3); assert.equal(calls.length, 2); assert.deepEqual(calls[1], ['repair_patches', { corrections: ['patch-2'] }]);
+    assert.match(result.text, /只修补/);
+});
+
+test('a blocked receipt stops the remaining tool calls and never starts a confirmation request', async t => {
+    const h = setup(t), capture = await h.capture({ sourceId: 'own', channel: { model: 'synthetic-model' } });
+    let requests = 0, calls = 0;
+    await assert.rejects(runWorkbench(capture, { messages: task, tools: [tool],
+        onTool: async () => { calls++; return { status: 'blocked', code: 'source_changed', message: '底稿已改变' }; },
+        requestChannel: async () => { requests++; return toolTurn([1, 2].map(id => ({ id: String(id), name: tool.name, arguments: {} }))); },
+    }), error => error.code === 'source_changed' && /底稿已改变/.test(error.message));
+    assert.equal(requests, 1); assert.equal(calls, 1);
+});
+
+test('reply-only retry exposes no business tools and saves the actual model response once', async t => {
+    const h = setup(t), capture = await h.capture({ sourceId: 'own', channel: { model: 'synthetic-model' } });
+    let requests = 0, replies = 0;
+    const result = await runWorkbench(capture, { messages: task, tools: [], replyOnly: true,
+        onTool: () => assert.fail('reply retry must not resubmit drafts'),
+        onReply: async info => { replies++; assert.match(info.text, /补齐/); },
+        onToolRoundComplete: async () => ({ status: 'pending_review', readyForReply: true }),
+        requestChannel: async (_, __, options) => {
+            requests++; assert.deepEqual(options.tools.map(value => value.name), ['workspace_write_file', 'workspace_finish']);
+            return toolTurn(replyCalls('补齐上次中断的结果确认：草案保持原版本，等待审核。'));
+        },
+    });
+    assert.equal(requests, 1); assert.equal(replies, 1); assert.match(result.text, /草案保持原版本/);
+});
+
+test('reply persistence failure cannot be swallowed as successful local finish', async t => {
+    const h = setup(t), capture = await h.capture({ sourceId: 'own', channel: { model: 'synthetic-model' } });
+    let requests = 0;
+    await assert.rejects(runWorkbench(capture, { messages: task, tools: [], replyOnly: true,
+        onReply: async () => { throw Error('确认文件保存失败'); },
+        requestChannel: async () => { requests++; return toolTurn(replyCalls('完整的模型说明')); },
+    }), /确认文件保存失败/);
+    assert.equal(requests, 1);
+});
+
+test('native round gate drains both proposals and saves a complete reply before native finish', async t => {
+    const h = setup(t), capture = await h.capture();
+    const receipts = []; let gateCount = 0, releaseGate, completed = false;
+    h.agent.readWorkspaceFile = async () => ({ text: '本批修改一条并新增一条。两条草案等待人工审核。' });
+    const run = runWorkbench(capture, { messages: task, tools: [tool],
+        onTool: async () => ({ status: 'pending_review' }),
+        onToolRoundComplete: async info => {
+            gateCount++;
+            if (info.results.length) { assert.equal(info.results.length, 2); await new Promise(resolve => { releaseGate = resolve; }); }
+            return { status: 'pending_review', readyForReply: true };
+        },
+        onReply: async info => { receipts.push(info); },
+    }).then(result => { completed = true; return result; });
+    await tick();
+    const event = h.seen.subscribers.get('run-1'), invoke = h.seen.callbacks.get(tool.name);
+    const emit = (type, values) => event({ type, payload: { invocationId: 'root', round: 1, ...values } });
+    emit('model_completed', { toolCallCount: 2 });
+    await invoke({ target: 'first' }, { runId: 'run-1', callId: 'one', signal: new AbortController().signal });
+    emit('tool_call_completed', { callId: 'one', name: tool.name });
+    await tick(); assert.equal(gateCount, 0);
+    await invoke({ target: 'second' }, { runId: 'run-1', callId: 'two', signal: new AbortController().signal });
+    emit('tool_call_completed', { callId: 'two', name: tool.name });
+    emit('model_completed', { round: 2, toolCallCount: 2 });
+    emit('workspace_file_written', { round: 2, path: WORKBENCH_OUTPUT_PATH, mode: 'overwrite' });
+    await tick(); assert.equal(gateCount, 1); assert.equal(receipts.length, 0);
+    releaseGate(); await tick(); assert.equal(receipts.length, 1); assert.equal(completed, false);
+    emit('tool_call_completed', { round: 2, callId: 'write', name: 'workspace.write_file' });
+    emit('tool_call_completed', { round: 2, callId: 'finish', name: 'workspace.finish' });
+    event({ type: 'run_completed', payload: {} });
+    const result = await run;
+    assert.equal(receipts.length, 1); assert.equal(result.text, receipts[0].text); assert.equal(gateCount, 2);
+    assert.deepEqual(h.seen.cancelled, []);
+});
+
+test('native failure after the reply file does not erase or duplicate its saved confirmation', async t => {
+    const h = setup(t), capture = await h.capture(); const replies = [];
+    const run = runWorkbench(capture, { messages: task, tools: [], replyOnly: true,
+        onReply: async info => { replies.push(info.text); },
+    });
+    const rejected = assert.rejects(run, /HTTP 502/);
+    await tick(); const event = h.seen.subscribers.get('run-1');
+    event({ type: 'workspace_file_written', payload: { path: WORKBENCH_OUTPUT_PATH, mode: 'overwrite' } });
+    await tick(); assert.deepEqual(replies, ['本批已完整提交。']);
+    event({ type: 'run_failed', payload: { message: 'HTTP 502: finish request failed' } });
+    await rejected; assert.equal(replies.length, 1); assert.deepEqual(h.seen.cancelled, []);
+});
+
+test('native completion awaits reply persistence and reports its failure without pretending to cancel a finished run', async t => {
+    const h = setup(t), capture = await h.capture(); let saved = 0;
+    const run = runWorkbench(capture, { messages: task, tools: [], replyOnly: true,
+        onReply: async () => { saved++; throw Error('本地回执存储失败'); },
+    });
+    const rejected = assert.rejects(run, error => error.nativeTerminal === true && /本地回执存储失败/.test(error.message));
+    await tick(); h.seen.subscribers.get('run-1')({ type: 'run_completed', payload: {} });
+    await rejected; assert.equal(saved, 1); assert.deepEqual(h.seen.cancelled, []);
+});
+
+test('native finish with unresolved repairs cannot publish a review-ready reply', async t => {
+    const h = setup(t), capture = await h.capture(); let replies = 0;
+    const run = runWorkbench(capture, { messages: task, tools: [tool],
+        onTool: async (_, args) => ({ status: args.first ? 'pending_review' : 'repair_required' }),
+        onToolRoundComplete: async () => ({ status: 'repair_required', readyForReply: false }),
+        onReply: async () => { replies++; },
+    });
+    const rejected = assert.rejects(run, error => error.code === 'reply_before_ready');
+    await tick();
+    const invoke = h.seen.callbacks.get(tool.name), event = h.seen.subscribers.get('run-1');
+    event({ type: 'model_completed', payload: { invocationId: 'root', round: 1, toolCallCount: 2 } });
+    await invoke({ first: true }, { runId: 'run-1', callId: 'saved', signal: new AbortController().signal });
+    event({ type: 'tool_call_completed', payload: { invocationId: 'root', round: 1, callId: 'saved', name: tool.name } });
+    await invoke({}, { runId: 'run-1', callId: 'partial', signal: new AbortController().signal });
+    event({ type: 'tool_call_completed', payload: { invocationId: 'root', round: 1, callId: 'partial', name: tool.name } });
+    event({ type: 'workspace_file_written', payload: { path: WORKBENCH_OUTPUT_PATH, mode: 'overwrite' } });
+    await tick(); assert.equal(replies, 0);
+    event({ type: 'run_completed', payload: {} });
+    await rejected; assert.equal(replies, 0);
+});
+
+test('a late native overwrite cannot replace the confirmation already opened for review', async t => {
+    const h = setup(t), capture = await h.capture(); const replies = []; let body = '已保存的第一版完整说明';
+    h.agent.readWorkspaceFile = async () => ({ text: body });
+    const run = runWorkbench(capture, { messages: task, tools: [], replyOnly: true,
+        onReply: async info => { replies.push(info.text); },
+    });
+    const rejected = assert.rejects(run, error => error.code === 'reply_already_saved');
+    await tick(); const event = h.seen.subscribers.get('run-1');
+    event({ type: 'workspace_file_written', payload: { path: WORKBENCH_OUTPUT_PATH, mode: 'overwrite' } });
+    await tick(); body = '后到的不同说明';
+    event({ type: 'workspace_file_written', payload: { path: WORKBENCH_OUTPUT_PATH, mode: 'overwrite' } });
+    await rejected;
+    assert.deepEqual(replies, ['已保存的第一版完整说明']); assert.deepEqual(h.seen.cancelled, ['run-1']);
+});
+
+test('a native failure in the same journal page drains the completed business checkpoint and confirmation file first', async t => {
+    const h = setup(t), capture = await h.capture();
+    let releaseGate, gateStarted = false, finished = false; const replies = [];
+    const run = runWorkbench(capture, { messages: task, tools: [tool],
+        onTool: async () => ({ status: 'pending_review' }),
+        onToolRoundComplete: async () => {
+            gateStarted = true;
+            await new Promise(resolve => { releaseGate = resolve; });
+            return { status: 'awaiting_reply', readyForReply: true };
+        },
+        onReply: async info => { replies.push(info.text); },
+    });
+    const rejected = assert.rejects(run, error => {
+        assert.equal(error.nativeTerminal, true);
+        assert.equal(error.partial.text, '本批已完整提交。');
+        return /finish failed/.test(error.message);
+    }).then(() => { finished = true; });
+    await tick();
+    const invoke = h.seen.callbacks.get(tool.name), event = h.seen.subscribers.get('run-1');
+    await invoke({ edits: [] }, { runId: 'run-1', callId: 'draft', signal: new AbortController().signal });
+    event({ type: 'model_completed', payload: { invocationId: 'root', round: 1, toolCallCount: 1 } });
+    event({ type: 'tool_call_completed', payload: { invocationId: 'root', round: 1, callId: 'draft', name: tool.name } });
+    event({ type: 'workspace_file_written', payload: { path: WORKBENCH_OUTPUT_PATH, mode: 'overwrite' } });
+    event({ type: 'run_failed', payload: { message: 'HTTP 502: finish failed' } });
+    await tick();
+    assert.equal(gateStarted, true); assert.equal(finished, false); assert.deepEqual(replies, []);
+    await assert.rejects(invoke({ edits: ['late'] }, { runId: 'run-1', callId: 'late', signal: new AbortController().signal }), /已经结束/);
+    releaseGate(); await rejected;
+    assert.deepEqual(replies, ['本批已完整提交。']); assert.deepEqual(h.seen.cancelled, []);
+});
+
+test('native finish tool failure cancels immediately but preserves queued explanation commits before rejecting', async t => {
+    const h = setup(t), capture = await h.capture();
+    let releaseGate, calls = 0, failed = false; const replies = [];
+    const run = runWorkbench(capture, { messages: task, tools: [tool],
+        onTool: async () => { calls++; return { status: 'pending_review' }; },
+        onToolRoundComplete: async () => {
+            await new Promise(resolve => { releaseGate = resolve; });
+            return { status: 'awaiting_reply', readyForReply: true };
+        },
+        onReply: async info => { replies.push(info.text); },
+    });
+    const rejected = assert.rejects(run, error => {
+        assert.equal(error.failure.toolName, 'workspace.finish');
+        assert.equal(error.partial.text, '本批已完整提交。');
+        assert.equal(error.nativeTerminal, true);
+        return /finish contract rejected/.test(error.message);
+    }).then(() => { failed = true; });
+    await tick();
+    const invoke = h.seen.callbacks.get(tool.name), event = h.seen.subscribers.get('run-1');
+    await invoke({ edits: [] }, { runId: 'run-1', callId: 'draft', signal: new AbortController().signal });
+    event({ type: 'model_completed', payload: { invocationId: 'root', round: 1, toolCallCount: 1 } });
+    event({ type: 'tool_call_completed', payload: { invocationId: 'root', round: 1, callId: 'draft', name: tool.name } });
+    event({ type: 'model_completed', payload: { invocationId: 'root', round: 2, toolCallCount: 2 } });
+    event({ type: 'workspace_file_written', payload: { path: WORKBENCH_OUTPUT_PATH, mode: 'overwrite' } });
+    event({ type: 'tool_call_completed', payload: { invocationId: 'root', round: 2, callId: 'write', name: 'workspace.write_file' } });
+    event({ type: 'tool_call_failed', payload: { invocationId: 'root', round: 2, callId: 'finish', toolId: 'builtin:workspace.finish', name: 'workspace.finish', message: 'finish contract rejected' } });
+    await tick();
+    assert.deepEqual(h.seen.cancelled, ['run-1']); assert.equal(failed, false); assert.deepEqual(replies, []);
+    await assert.rejects(invoke({ edits: ['late'] }, { runId: 'run-1', callId: 'late', signal: new AbortController().signal }), /finish contract rejected/);
+    assert.equal(calls, 1);
+    event({ type: 'run_cancelled', payload: {} });
+    releaseGate(); await rejected;
+    assert.deepEqual(replies, ['本批已完整提交。']); assert.deepEqual(h.seen.cancelled, ['run-1']);
 });
