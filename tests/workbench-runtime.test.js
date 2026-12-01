@@ -5,6 +5,7 @@ import { captureWorkbenchContext, captureTaskContextSeed, assembleWorkbenchPromp
 import { runWorkbench, cancelWorkbenchRun, readWorkbenchRunLog } from '../lib/workbench/llm.js';
 import { listPresets, promptSettings, normalizeGenerationSettings, prepareNativeProfile, snapshotText, WORKBENCH_OUTPUT_PATH } from '../lib/workbench/tt.js';
 import { settingsWithDefaults } from '../lib/workbench/model.js';
+import { GPROXY_CACHE_1H } from '../lib/workbench/prompt-cache.js';
 
 const copy = value => structuredClone(value);
 const tool = { name: 'stage_changes', description: 'Save complete drafts', parameters: { type: 'object', properties: { edits: { type: 'array' } }, required: ['edits'] } };
@@ -88,6 +89,26 @@ function setup(t, options = {}) {
 }
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
+test('archive cache markers decorate only outgoing fixed messages on both API paths', async t => {
+    for (const sourceId of ['main', 'own']) await t.test(sourceId, async t => {
+        const h = setup(t), capture = await h.capture({ sourceId, channel: { model: 'synthetic-model' } });
+        const saved = runtimeCapture(capture), frozen = copy(saved.frozen), source = copy(capture.rawMessages);
+        const first = await assembleWorkbenchPrompt(capture, task, '固定运行协议');
+        const messages = first.promptSnapshot.messages, text = snapshotText(first.promptSnapshot);
+        assert.equal(text.split(GPROXY_CACHE_1H).length - 1, 2);
+        assert.ok(messages[0].parts[0].text.endsWith('</workbench_duties>\n' + GPROXY_CACHE_1H));
+        const tail = messages.findIndex(message => message.parts[0].text.includes('<workbench_floor index="1">'));
+        assert.ok(messages[tail].parts[0].text.endsWith('</workbench_floor>\n' + GPROXY_CACHE_1H));
+        assert.equal(messages.at(-1).parts[0].text, task[0].content);
+        const next = await assembleWorkbenchPrompt(capture, [...task, { role: 'assistant', content: '前批讨论' }, { role: 'user', content: '本轮补充要求' }], '固定运行协议');
+        assert.deepEqual(next.promptSnapshot.messages.slice(0, tail + 1), messages.slice(0, tail + 1));
+        assert.deepEqual(saved.frozen, frozen); assert.deepEqual(capture.rawMessages, source);
+        assert.doesNotMatch(JSON.stringify([capture, first.frozenRunInputSnapshot, h.seen.assemblies]), /GPROXY_MAGIC/);
+        const free = await h.capture({ sourceId, channel: { model: 'synthetic-model' }, mode: 'free' });
+        assert.doesNotMatch(snapshotText((await assembleWorkbenchPrompt(free, task)).promptSnapshot), /GPROXY_MAGIC/);
+    });
+});
+
 test('tag filters clean both API prompt paths and their chat macros without altering other materials', async t => {
     const h = setup(t), cleanTags = ['<sxrp>', '<archive type="关系">'];
     h.chat[0].mes = '保留用户正文<archive type="关系">正文隐藏甲</archive>';
@@ -147,6 +168,8 @@ test('native deep thinking, tool progress and output get a fresh idle window; a 
     const pending = runWorkbench(capture, { messages: task, tools: [tool] });
     const rejected = assert.rejects(pending, e => e.code === 'timeout' && /600 秒.*已收到模型正文/.test(e.message));
     await tick();
+    assert.equal(snapshotText(h.seen.starts[0].promptSnapshot).split(GPROXY_CACHE_1H).length - 1, 2);
+    assert.doesNotMatch(JSON.stringify(h.seen.starts[0].frozenRunInputSnapshot), /GPROXY_MAGIC/);
     const live = h.seen.live.get('run-1');
     t.mock.timers.tick(300_000); // No output for five minutes before the first reasoning delta.
     live({ type:'responseAppend', invocationId:'root', reasoning:'private chain' });
@@ -683,6 +706,8 @@ test('provider drains all business calls and awaits the model-authored reply bef
     assert.equal(finished, false); assert.equal(saved.length, 1); assert.equal(requests.length, 2);
     assert.equal(saved[0].text, text); assert.equal(saved[0].path, WORKBENCH_OUTPUT_PATH);
     assert.deepEqual(requests[0].names, requests[1].names);
+    assert.equal(requests[0].messages.filter(message => message.content.includes(GPROXY_CACHE_1H)).length, 2);
+    assert.deepEqual(requests[1].messages.slice(0, requests[0].messages.length), requests[0].messages);
     releaseReply(); const result = await run;
     assert.equal(result.text, text); assert.equal(result.usage.prompt_tokens, 250); assert.equal(result.usage.completion_tokens, 50);
     assert.equal(requests.length, 2);

@@ -16,7 +16,7 @@ test('independent API settings do not inherit memory or story generation setting
 test('cleaning rules upgrade empty, normalize literally and survive settings serialization',()=>{
     const legacy={schemaVersion:3,generation:{timeoutSec:900},tasks:{free:'保留我的提示'}};
     const upgraded=settingsWithDefaults(legacy);
-    assert.equal(upgraded.schemaVersion,6);assert.deepEqual(upgraded.cleanTags,[]);
+    assert.equal(upgraded.schemaVersion,7);assert.deepEqual(upgraded.cleanTags,[]);
     upgraded.cleanTags.push('<sxrp>');assert.deepEqual(DEFAULT_SETTINGS.cleanTags,[]);
     const saved=validateSettings({...upgraded,cleanTags:['sxrp','<SXRP>','<archive type="关系">']});
     assert.deepEqual(saved.cleanTags,['<sxrp>','<archive type="关系">']);
@@ -222,13 +222,13 @@ test('confirmation retry is confined to its persisted batch and carries factual 
     ]};
     const prompt=confirmationPrompt(job,{phase:'edit',batchId:'current',draftRevision:4,planRevision:2});
     const data=JSON.parse(prompt.split('\n\n').find(line=>line.startsWith('{')));
-    assert.deepEqual(data.range,{firstFloor:10,lastFloor:90});assert.deepEqual(data.counts,{create:1,modify:1,delete:1});
+    assert.deepEqual(data.range,{firstFloor:10,lastFloor:90});assert.equal(data.counts,undefined);
     assert.equal(data.status,'draft_pending_review');assert.equal(data.hostWritten,false);
     assert.equal(data.draftRevision,4);assert.equal(data.planRevision,2);assert.equal(data.changes[0].reason,'纠正时间\n合并重复');
-    assert.deepEqual(data.changes[0].metadataFields,['position']);assert.equal(data.changes[0].beforeChars,body.length);
+    assert.deepEqual(data.changes[0],{id:'a',target:'world:w:1',title:'线索',action:'replace',reason:'纠正时间\n合并重复'});
     assert.equal(data.proposedReport.retained[0].key,'ongoing');assert.equal(data.previousError,'上一轮确认请求失败');
     assert.doesNotMatch(prompt,/不得重发的剧情全文|上批正文|上批标题|新条目全文|删除条目全文/);
-    assert.match(prompt,/不再读取剧情/);assert.match(prompt,/待用户审核/);assert.match(prompt,/确认文件是必要结果/);
+    assert.match(prompt,/不再读取剧情/);assert.match(prompt,/待用户审核/);assert.match(prompt,/下一轮保存简短回执/);assert.doesNotMatch(prompt,/逐项说明|各类数量|完整改动说明/);
     assert.throws(()=>confirmationPrompt(job,{batchId:'missing'}),/批次已不存在/);
     job.batches[1].patchRepair={groups:[{pending:[{id:'P1.1'}]}]};
     assert.throws(()=>confirmationPrompt(job,{batchId:'current'}),/仍有待修项目/);
@@ -269,7 +269,7 @@ test('unsealed draft recovery exposes thin saved facts and an explicit completio
         ],explanation:batch.explanation,report:{cleared:[],retained:batch.report.retained,closed:[]}});
         assert.doesNotMatch(prompt,/不能重发的/);assert.match(prompt,/不得向 propose_changes 重交其中的成功目标/);
         assert.match(prompt,/propose_changes\(\{operations:\[\],complete:true\}\)/);
-        assert.match(prompt,/没有任何待修项/);assert.match(prompt,/下一轮写完整确认文件并同轮调用 finish/);
+        assert.match(prompt,/没有任何待修项/);assert.match(prompt,/下一轮写简短回执文件并同轮调用 finish/);
         assert.match(prompt,/固定正文范围：10–90楼/);
     }
     assert.deepEqual(job,original,'recovery prompting must not alter persisted drafts or report');
@@ -302,7 +302,7 @@ test('user-requested draft revision uses current versions and requires a new con
     ]};
     const job={mode:'archive',scope:{worldNames:[]},firstFloor:0,lastFloor:50,batches:[batch],plan:[]},before=structuredClone(job);
     const prompt=taskInstructions(job,settingsWithDefaults(),'revise','修改第一项的语气');
-    assert.match(prompt,/旧确认说明保留为历史.*新草案版本必须另写完整改动说明/);
+    assert.match(prompt,/旧确认说明保留为历史.*新草案版本需另写简短回执/);
     assert.match(prompt,/read_drafts/);assert.match(prompt,/当前 after/);assert.match(prompt,/draftRevision/);
     assert.match(prompt,/complete:false/);assert.match(prompt,/revision_conflict.*重读/);
     assert.match(prompt,/revision_invalid.*全部未保存.*重新提交整组/);
