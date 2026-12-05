@@ -274,3 +274,54 @@ test('连接测试只发送固定短句，实际返回正文后才算成功', as
     globalThis.fetch = async () => json({ choices: [{ message: { content: '', reasoning_content: 'only reasoning' }, finish_reason: 'stop' }] });
     await assert.rejects(testChannel(channel()), error => error.code === 'EMPTY_RESPONSE');
 });
+
+test('独立 API 在流结束前交付可见推理与正文；签名和保活不会生成显示文本', async () => {
+    host();
+    let stream;
+    const statuses = [], thoughts = [], replies = [];
+    globalThis.fetch = async () => new Response(new ReadableStream({start(controller) { stream = controller; }}),
+        {headers: {'content-type': 'text/event-stream'}});
+    const request = requestChannel(channel({stream:true, model:'claude-opus-5-5'}), messages, {
+        onStatus:stage => statuses.push(stage), onReasoning:(_, text) => thoughts.push(text), onText:(_, text) => replies.push(text),
+    });
+    const write = async data => {
+        stream.enqueue(new TextEncoder().encode(data));
+        await new Promise(resolve => setImmediate(resolve));
+    };
+    await write(': keep-alive\n\n');
+    assert.match(statuses.at(-1), /流已连接/);
+    await write(event(delta({content:[{type:'thinking',thinking:'核对'}]})));
+    assert.deepEqual(thoughts,['核对']);
+    assert.match(statuses.at(-1), /已收到模型推理/);
+    await write(event(delta({thinking:'范围'})));
+    await write(event(delta({reasoning_details:[{type:'reasoning.text',text:'核对范围',signature:'synthetic'}]})));
+    await write(event(delta({reasoning_details:[{type:'reasoning.encrypted',data:'opaque'}]})));
+    assert.deepEqual(thoughts,['核对','核对范围']);
+    await write(event(delta({content:'答复'})));
+    assert.deepEqual(replies,['答复']);
+    await write(event(delta({},'stop'))+'data: [DONE]\n\n');
+    assert.equal((await request).reasoning,'核对范围');
+});
+
+test('gproxy 的 Messages 地址显式请求可见推理，并保留工具回合所需的原始块', async () => {
+    host();
+    const native = {claude:{content:[{type:'thinking',thinking:'核对',signature:'synthetic-signature'},
+        {type:'tool_use',id:'one',name:'edit_batch',input:{edits:[]}}],stop_reason:'tool_use'}};
+    const answer = full([call('one','{"edits":[]}')]);
+    Object.assign(answer.choices[0].message,{native,reasoning_content:'核对'});
+    let sent;
+    globalThis.fetch = async (_, options) => { sent = JSON.parse(options.body); return json(answer); };
+    const opus = channel({url:'https://synthetic.invalid/merge/v1/messages/',model:'claude-opus-5-5',reasoningEffort:'high'});
+    const result = await requestChannel(opus,messages,{tools});
+    assert.equal(sent.custom_api_format,'claude_messages');
+    assert.equal(sent.custom_url,'https://synthetic.invalid/merge/v1');
+    assert.deepEqual(JSON.parse(sent.custom_include_body),{thinking:{type:'adaptive',display:'summarized'}});
+    assert.equal(sent.reasoning_effort,'high');
+    assert.equal(sent.use_sysprompt,true);
+    assert.deepEqual(sent.messages,messages);
+    assert.equal(sent.tools[0].function.name,'edit_batch');
+    assert.deepEqual(result.native,native);
+    assert.equal(result.reasoning,'核对');
+    await requestChannel({...opus,reasoningEffort:'none'},messages);
+    assert.equal(JSON.parse(sent.custom_include_body).thinking,undefined);
+});

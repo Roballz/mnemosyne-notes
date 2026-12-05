@@ -401,3 +401,26 @@ test('repair details render exact text on expansion and partial review only save
     const dialog=reviewBatch(view);click(dialog,'暂存并返回');
     await until(()=>drafts.length===1);assert.equal(writes.length,0);assert.equal(dialog.open,false);view.close();
 });
+
+test('输入框按显示行数展开，全屏与底部共用编辑节点，发送后恢复自适应', async()=>{
+    const {view}=setup();
+    await view.open();
+    const input=view.input;
+    let measured=46;
+    Object.defineProperty(input,'scrollHeight',{get:()=>measured});
+    input.value='测试草稿';input.oninput();assert.equal(view.expandInput.hidden,true);
+    measured=66;input.oninput();assert.equal(view.expandInput.hidden,false);
+    view.expandInput.click();
+    assert.equal(view.panel.classList.contains('mn-wb-edit-full'),true);
+    assert.equal(view.expandInput.getAttribute('aria-label'),'收回输入框');
+    assert.equal(view.input,input);
+    input.value='修改后的草稿';input.oninput();
+    view.keydown({key:'Escape',isComposing:true});assert.equal(view.inputExpanded,true);
+    view.expandInput.click();
+    assert.equal(view.input.value,'修改后的草稿');assert.equal(view.opened,true);
+    view.nativeInputSize=true;
+    assert.equal(view.takeInput(),'修改后的草稿');
+    input.value='新一条';input.oninput();
+    assert.ok(!input.style.height);assert.equal(view.expandInput.hidden,true);
+    view.close();
+});

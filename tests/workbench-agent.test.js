@@ -220,8 +220,14 @@ test('free-mode read-only queries may write their complete explanation in the ne
         const h = setup(t, sourceId); h.c.state.mode = 'free';
         const job = await h.c.newJob(), text = '查询结果：S-001 当前正文是“旧内容甲”。本轮没有提交修改，也没有写入世界书。';
         h.replyText = text;
+        const args = { ids: [h.targets[0].id] };
+        const native = { claude: { content: [
+            { type: 'thinking', thinking: '读取所选条目', signature: 'synthetic-signature' },
+            { type: 'tool_use', id: 'read', name: 'read_settings', input: args },
+        ], stop_reason: 'tool_use' } };
         h.respond = async (_, messages) => {
-            if (h.seen.requests.length === 1) return toolTurn([{ id: 'read', name: 'read_settings', arguments: { ids: [h.targets[0].id] } }]);
+            if (h.seen.requests.length === 1) return { ...toolTurn([{ id: 'read', name: 'read_settings', arguments: args }]), native };
+            assert.deepEqual(messages.find(message => message.tool_calls)?.native, native);
             assert.equal(h.seen.requests.length, 2); assert.equal(receipts(messages)[0][0].content, h.targets[0].content);
             return replyTurn(text);
         };
