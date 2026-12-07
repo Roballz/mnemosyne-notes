@@ -399,3 +399,52 @@ test('设置重新打开可立即发现远端发布，失败保留上次结果�
     latest='0.1.0';row.querySelector('.mn-version-current').click();await until(()=>update.hidden);
     assert.equal(calls.length,4);
 });
+
+test('设置页导出父聊天，在子分支导入主题、拆分规则，编辑未匹配备注后重复导入',async t=>{
+    const {document:d,ctx,workers,emit}=setup();
+    let chatId='backup-parent';
+    ctx.getCurrentChatId=()=>chatId;
+    const key=id=>JSON.stringify(['character',1,id]);
+    const {blankFolder,digest,identity}=await import('../lib/model.js');
+    await db.mutateBook(key(chatId),b=>{
+        b.tabNames=['私信'];b.people=['甲'];b.folders=[{...blankFolder('来信'),names:['私信 / 甲']}];
+    });
+    await db.saveNote(key(chatId),{id:'mark',floor:0,note:'原备注',tags:['约定'],people:['甲'],folders:['来信'],
+        identity:identity(ctx.chat[0]),hash:digest(ctx.chat[0].mes)},()=>{});
+    let blob,confirmation='';
+    const create=URL.createObjectURL.bind(URL);
+    t.mock.method(URL,'createObjectURL',value=>{blob=value;return create(value);});
+    const prior=globalThis.confirm;
+    globalThis.confirm=message=>{confirmation=message;return true;};
+    t.after(async()=>{globalThis.confirm=prior;for(const w of workers)await w.terminate();});
+    const click=async(scope,label)=>(await until(()=>[...scope.querySelectorAll('button')].find(b=>b.textContent===label))).click();
+    const {activate}=await import('../index.js?portable-backup');activate();
+    await openNotebook(d);
+    const panel=d.querySelector('.mn-panel'),root=d.querySelector('#mnemosyne-notes');
+    await click(panel,'设置');await click(panel,'深蓝 · 深色');await click(panel,'导出聊天备份');
+    await until(()=>blob);const json=await blob.text();
+    assert.equal(JSON.parse(json).theme,'dark');
+    chatId='backup-child';ctx.chat=[{...ctx.chat[0],mes:'改写的正文'}];
+    await emit('CHAT_CHANGED');await click(panel,'白绿 · 浅色');
+    async function restore(fileText) {
+        const file=await until(()=>[...panel.querySelectorAll('input')].find(el=>el.accept==='.json'));
+        Object.defineProperty(file,'files',{configurable:true,value:[{text:async()=>fileText}]});
+        await file.onchange();
+    }
+    await restore(json);
+    assert.match(confirmation,/其他聊天/);assert.equal(root.dataset.theme,'dark');
+    assert.deepEqual((await db.getBook(key(chatId))).tabNames,['私信']);
+    await click(panel,'收藏');
+    (await until(()=>[...panel.querySelectorAll('.mn-entry')].find(b=>b.textContent.includes('原文未匹配')))).click();
+    const detail=await until(()=>d.querySelector('.mn-note-dialog'));
+    assert.match(detail.textContent,/原备注/);assert.doesNotMatch(detail.textContent,/改写的正文/);
+    await click(detail,'编辑备注与标签');
+    const editor=await until(()=>d.querySelector('dialog[aria-label="编辑收藏"]'));
+    editor.querySelector('textarea').value='子分支备注';await click(editor,'确认收藏');
+    await until(()=>!d.querySelector('dialog'));
+    await click(panel,'设置');await click(panel,'墨绿 · 霓虹');
+    const legacy=JSON.parse(json);legacy.version=1;delete legacy.theme;
+    await restore(JSON.stringify(legacy));assert.equal(root.dataset.theme,'neon');
+    assert.equal((await db.list(key(chatId),'note')).rows[0].note,'子分支备注');
+    assert.equal((await db.list(key('backup-parent'),'note')).rows[0].note,'原备注');
+});
