@@ -108,6 +108,39 @@ test('saving during an invalid tag import waits and keeps the error visible inst
     dialog.close();
 });
 
+test('review panes sync in either direction without feeding rounded scroll events back', async () => {
+    const {view, document, drafts, writes} = setup();
+    const dialog = reviewBatch(view);
+    await until(() => dialog.querySelector('.mn-wb-add'));
+    const old = dialog.querySelector('.mn-wb-old'), editor = dialog.querySelector('.mn-wb-editor');
+    const highlight = dialog.querySelector('.mn-wb-highlight'), section = old.parentElement;
+    function setRange(pane, range) {
+        let top = 0;
+        Object.defineProperties(pane, {
+            clientHeight: {value: 100}, scrollHeight: {value: 100 + range, writable: true},
+            scrollTop: {get: () => top, set: value => {top = Math.round(value);}},
+        });
+    }
+    setRange(old, 1000); setRange(editor, 80);
+    const fire = (pane, type = 'scroll') => pane.dispatchEvent(new document.defaultView.Event(type));
+    old.scrollTop = 506; fire(old);
+    assert.equal(editor.scrollTop, 40); assert.equal(highlight.scrollTop, 40);
+    fire(editor); assert.equal(old.scrollTop, 506);
+
+    editor.scrollTop = 80; editor.scrollLeft = 3; fire(editor);
+    assert.equal(old.scrollTop, 1000); assert.equal(highlight.scrollLeft, 3);
+    // The user takes over the old pane before its programmatic event arrives.
+    old.scrollTop = 0; fire(old); assert.equal(editor.scrollTop, 0);
+    section.open = false; editor.scrollTop = 60; fire(editor);
+    assert.equal(old.scrollTop, 0); assert.equal(highlight.scrollTop, 60);
+    section.open = true; fire(section, 'toggle'); assert.equal(old.scrollTop, 750);
+
+    editor.scrollHeight = editor.clientHeight; editor.scrollTop = 0; fire(editor);
+    assert.equal(old.scrollTop, 750);
+    assert.equal(drafts.length, 0); assert.equal(writes.length, 0);
+    dialog.close();
+});
+
 test('sequential review edits directly, skips one target, and saves only at final button',async()=>{
     const {view,document,writes,drafts,click}=setup();const dialog=reviewBatch(view);
     await until(()=>dialog.querySelector('.mn-wb-add'));
