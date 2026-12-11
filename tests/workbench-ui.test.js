@@ -141,6 +141,60 @@ test('review panes sync in either direction without feeding rounded scroll event
     dialog.close();
 });
 
+test('review keeps shared lines aligned past a large insertion and lets the longer draft scroll through its tail', async () => {
+    const {view, batch, document, drafts} = setup();
+    const lines = Array.from({length: 100}, (_, i) => 'line ' + i);
+    const additions = Array.from({length: 40}, (_, i) => 'insert ' + i);
+    const item = batch.items[0];
+    item.before.content = lines.join('\n');
+    item.after.content = [...lines.slice(0, 20), ...additions, ...lines.slice(20), ...additions].join('\n');
+    const dialog = reviewBatch(view);
+    const old = dialog.querySelector('.mn-wb-old'), editor = dialog.querySelector('.mn-wb-editor');
+    const highlight = dialog.querySelector('.mn-wb-highlight');
+    await until(() => highlight.textContent.includes('insert 39'));
+    // Linkedom has no layout. Give each rendered line 20px and the viewport five lines.
+    for (const [pane, height] of [[old, 2000], [editor, 3600], [highlight, 3600]]) {
+        Object.assign(pane, {clientHeight: 100, clientWidth: 400, clientTop: 0, scrollTop: 0, scrollHeight: height});
+        pane.getBoundingClientRect = () => ({top: 0});
+    }
+    let measurements = 0;
+    document.createRange = () => {
+        let text, start;
+        return {
+            setStart(node, index) { text = node; start = index; }, setEnd() {},
+            getBoundingClientRect() {
+                const pane = text.parentElement.parentElement;
+                let prefix = '';
+                for (const span of pane.children) {
+                    if (span === text.parentElement) break;
+                    prefix += span.textContent;
+                }
+                measurements++;
+                const line = (prefix + text.data.slice(0, start)).split('\n').length - 1;
+                return {top: line * 20 - pane.scrollTop};
+            },
+        };
+    };
+    const scroll = (pane, top) => {
+        pane.scrollTop = top;
+        pane.dispatchEvent(new document.defaultView.Event('scroll'));
+    };
+    scroll(old, 1000);
+    assert.equal(editor.scrollTop, 1800);
+    const firstMeasurements = measurements;
+    scroll(old, 1020);
+    assert.equal(editor.scrollTop, 1820);
+    assert.equal(measurements, firstMeasurements);
+    scroll(editor, 2000);
+    assert.equal(old.scrollTop, 1200);
+    scroll(old, 1900);
+    assert.equal(editor.scrollTop, 2700);
+    scroll(editor, 3500);
+    assert.equal(old.scrollTop, 1900);
+    assert.equal(drafts.length, 0);
+    dialog.close();
+});
+
 test('sequential review edits directly, skips one target, and saves only at final button',async()=>{
     const {view,document,writes,drafts,click}=setup();const dialog=reviewBatch(view);
     await until(()=>dialog.querySelector('.mn-wb-add'));
