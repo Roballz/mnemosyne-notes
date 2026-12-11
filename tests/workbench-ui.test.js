@@ -141,6 +141,32 @@ test('review panes sync in either direction without feeding rounded scroll event
     dialog.close();
 });
 
+test('saved snapshot scrolls in both directions without rereading storage, and unlinks on close', async () => {
+    const {view, c, document, drafts, writes} = setup();
+    const snapshot = {id:'saved', title:'对照片段', createdAt:1, status:'applied', before:{content:'旧文'}, after:{content:'新稿'}};
+    let reads = 0;
+    c.api = {storage:{listSnapshots:async () => [snapshot], getSnapshot:async () => {reads++; return snapshot;}}};
+    await view.snapshots();
+    await document.querySelector('.mn-wb-records .mn-entry').onclick();
+    const dialog = document.querySelector('dialog[aria-label="快照原文与修改"]');
+    await until(() => dialog.querySelector('.mn-wb-add'));
+    const [old, next] = dialog.querySelectorAll('.mn-wb-compare pre');
+    assert.deepEqual([old.textContent, next.textContent], ['旧文', '新稿']);
+    assert.deepEqual([old.previousElementSibling.textContent, next.previousElementSibling.textContent], ['旧版本', '新版本']);
+    Object.assign(old, {clientHeight:100, scrollHeight:1100, scrollTop:0});
+    Object.assign(next, {clientHeight:100, scrollHeight:500, scrollTop:0});
+    const scroll = (pane, top) => {
+        pane.scrollTop = top;
+        pane.dispatchEvent(new document.defaultView.Event('scroll'));
+    };
+    scroll(old, 250); assert.equal(next.scrollTop, 100);
+    scroll(next, 200); assert.equal(old.scrollTop, 500);
+    dialog.close();
+    scroll(old, 1000); assert.equal(next.scrollTop, 200);
+    assert.equal(reads, 1);
+    assert.equal(drafts.length, 0); assert.equal(writes.length, 0);
+});
+
 test('review keeps shared lines aligned past a large insertion and lets the longer draft scroll through its tail', async () => {
     const {view, batch, document, drafts} = setup();
     const lines = Array.from({length: 100}, (_, i) => 'line ' + i);

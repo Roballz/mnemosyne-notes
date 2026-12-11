@@ -439,11 +439,12 @@
 .mn-notebook .mn-wb-dialog pre.mn-wb-meta {background:var(--wb-inset)!important;padding:8px;border-radius:6px;}
 .mn-wb-compare {display:grid;grid-template-columns:minmax(0,1fr);gap:3px;flex:none;--mn-review-height:clamp(128px,30dvh,360px);}
 .mn-wb-compare>.mn-hint {margin:0;line-height:1.3;}
-.mn-wb-compare .mn-wb-old,.mn-wb-compare .mn-wb-editor-wrap {height:var(--mn-review-height);min-height:0;max-height:none;}
+.mn-wb-compare .mn-wb-diff,.mn-wb-compare .mn-wb-editor-wrap {height:var(--mn-review-height);min-height:0;max-height:none;}
+.mn-wb-compare>.mn-wb-diff {margin:0;}
 .mn-wb-compare .mn-wb-old {margin:3px 0 0;}
 .mn-wb-editor-wrap {position:relative;background:var(--surface);border:1px solid var(--line);border-radius:10px;overflow:hidden;}
 .mn-notebook .mn-wb-editor,.mn-wb-highlight {position:absolute;inset:0;width:100%;height:100%;margin:0;border:0!important;border-radius:0!important;}
-.mn-notebook .mn-wb-editor,.mn-wb-highlight,.mn-wb-compare .mn-wb-old {padding:12px!important;white-space:pre-wrap;overflow-wrap:break-word;word-break:normal;tab-size:4;font:14px/1.75 ui-monospace,"Noto Sans CJK SC",monospace!important;letter-spacing:normal;box-sizing:border-box;scrollbar-gutter:stable;scrollbar-width:thin;}
+.mn-notebook .mn-wb-editor,.mn-wb-highlight,.mn-wb-compare .mn-wb-diff {padding:12px!important;white-space:pre-wrap;overflow-wrap:break-word;word-break:normal;tab-size:4;font:14px/1.75 ui-monospace,"Noto Sans CJK SC",monospace!important;letter-spacing:normal;box-sizing:border-box;scrollbar-gutter:stable;scrollbar-width:thin;}
 .mn-notebook .mn-wb-dialog pre.mn-wb-highlight {max-height:none;overflow:hidden;pointer-events:none;color:var(--ink);}
 .mn-notebook .mn-wb-dialog textarea.mn-wb-editor {resize:none;overflow:auto;background:transparent!important;color:transparent!important;-webkit-text-fill-color:transparent!important;caret-color:var(--ink);box-shadow:none!important;text-shadow:none!important;scrollbar-width:thin;}
 .mn-notebook .mn-wb-dialog .mn-wb-editing textarea.mn-wb-editor {color:var(--ink)!important;-webkit-text-fill-color:var(--ink)!important;background:var(--wb-field)!important;}
