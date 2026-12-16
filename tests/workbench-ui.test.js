@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { parseHTML } from 'linkedom/worker';
 import { WorkbenchView } from '../lib/workbench/view.js';
-import { metadataEditor,reviewBatch } from '../lib/workbench/review.js';
+import { metadataEditor,reviewBatch,snapshotDiff } from '../lib/workbench/review.js';
 import { settingsWithDefaults } from '../lib/workbench/model.js';
 const wait=ms=>new Promise(r=>setTimeout(r,ms));
 async function until(fn){for(let i=0;i<80;i++){const value=fn();if(value)return value;await wait(5);}throw Error('UI did not settle');}
@@ -536,4 +536,94 @@ test('输入框按显示行数展开，全屏与底部共用编辑节点，发�
     input.value='新一条';input.oninput();
     assert.ok(!input.style.height);assert.equal(view.expandInput.hidden,true);
     view.close();
+});
+
+function longReview(batch){
+    batch.items.length=1;
+    const item=batch.items[0],fill='甲😀乙丁'.repeat(2000);
+    item.before.content=fill+'原甲'+fill+'原乙'+fill+'原丙'+fill;
+    item.after.content=fill+'更新一'+fill+fill+'更新三'+fill;
+    return item;
+}
+test('40k single paragraph review edits only the visible range and saves the entire draft including offscreen changes',async()=>{
+    const {view,batch,writes,drafts,click}=setup(),item=longReview(batch);
+    const dialog=reviewBatch(view),editor=dialog.querySelector('.mn-wb-editor');
+    await until(()=>dialog.textContent.includes('改动 1 / 3'));
+    assert.equal(dialog.querySelector('.mn-wb-remove').textContent,'原甲');
+    assert.equal(dialog.querySelector('.mn-wb-highlight .mn-wb-add').textContent,'更新一');
+    assert.ok(editor.value.length<150&&editor.value.isWellFormed());
+    editor.value=editor.value.replace('更新一','人工改写第一处');editor.oninput();
+    click(dialog,'下一处');
+    assert.equal(dialog.querySelector('.mn-wb-remove').textContent,'原乙');
+    assert.equal(dialog.querySelector('.mn-wb-highlight .mn-wb-add'),null);
+    click(dialog,'下一处');
+    assert.equal(dialog.querySelector('.mn-wb-highlight .mn-wb-add').textContent,'更新三');
+    editor.value=editor.value.replace('更新三','终');editor.oninput();
+    click(dialog,'上一处');click(dialog,'上一处');
+    assert.match(editor.value,/人工改写第一处/);
+    const expected=item.after.content.replace('更新一','人工改写第一处').replace('更新三','终');
+    click(dialog,'全文');
+    assert.equal(editor.value,expected);
+    await until(()=>dialog.querySelector('.mn-wb-highlight').textContent===expected+'\n');
+    click(dialog,'切片');click(dialog,'下一处');click(dialog,'下一处');
+    assert.match(editor.value,/终/);
+    assert.equal(writes.length,0);assert.equal(drafts.length,0);
+    click(dialog,'全部保存');await until(()=>writes.length);
+    assert.equal(writes[0][0].after.content,expected);
+    assert.equal(writes[0][0].before.content,item.before.content);
+});
+test('closing during composition retains a complete draft without touching its original source',async()=>{
+    const {view,batch,writes,drafts,click}=setup(),item=longReview(batch);
+    const dialog=reviewBatch(view),editor=dialog.querySelector('.mn-wb-editor');
+    await until(()=>dialog.textContent.includes('改动 1 / 3'));
+    click(dialog,'下一处');click(dialog,'下一处');
+    editor.oncompositionstart();editor.value=editor.value.replace('更新三','补写');editor.oninput();
+    dialog.close();await until(()=>drafts.length);
+    assert.equal(drafts.at(-1).value[0].after.content,item.after.content.replace('更新三','补写'));
+    assert.equal(writes.length,0);
+});
+test('snapshot navigation reuses one diff, keeps the source read-only and shows full text on demand',async t=>{
+    const {view,batch,click}=setup(),item=longReview(batch);
+    const {diffText}=await import('../lib/workbench/diff-worker.js');
+    let requests=0;
+    globalThis.Worker=class{
+        postMessage({id,before,after}){requests++;queueMicrotask(()=>this.onmessage({data:{id,segments:diffText(before,after)}}));}
+        terminate(){}
+    };
+    t.after(()=>{globalThis.Worker=undefined;});
+    const {el}=snapshotDiff(view,item);
+    await until(()=>el.textContent.includes('改动 1 / 3'));
+    assert.equal(el.querySelector('textarea'),null);
+    click(el,'下一处');click(el,'下一处');assert.match(el.textContent,/更新三/);
+    click(el,'全文');
+    const [a,b]=el.querySelectorAll('.mn-wb-compare pre');
+    assert.equal(a.textContent,item.before.content);assert.equal(b.textContent,item.after.content);
+    click(el,'切片');assert.match(el.textContent,/改动 3 \/ 3/);
+    assert.equal(requests,1);el.close();
+});
+test('stale worker replies cannot replace another slice, and a full edit invalidates old offsets',async t=>{
+    const {view,batch,click,drafts}=setup(),item=longReview(batch),pending=[];
+    const {diffText}=await import('../lib/workbench/diff-worker.js');
+    globalThis.Worker=class{
+        postMessage({id,before,after}){pending.push(()=>this.onmessage({data:{id,segments:diffText(before,after)}}));}
+        terminate(){}
+    };
+    t.after(()=>{globalThis.Worker=undefined;});
+    const el=reviewBatch(view),editor=el.querySelector('.mn-wb-editor');
+    pending.shift()();
+    editor.value=editor.value.replace('更新一','新一');editor.oninput();
+    await until(()=>pending.length);
+    click(el,'下一处');pending.shift()();
+    assert.equal(el.querySelector('.mn-wb-old .mn-wb-remove').textContent,'原乙');
+    click(el,'全文');
+    editor.value='新开头'+editor.value;editor.oninput();
+    pending.shift()();
+    assert.ok(el.querySelector('.mn-wb-slices').hidden);
+    await until(()=>pending.length);pending.shift()();
+    click(el,'切片');
+    assert.match(el.textContent,/改动 2 \/ 4/);
+    assert.match(editor.value,/新一/);
+    editor.value=editor.value.replace('新一','改好');editor.oninput();el.close();
+    await until(()=>drafts.length);
+    assert.equal(drafts[0].value[0].after.content,'新开头'+item.after.content.replace('更新一','改好'));
 });

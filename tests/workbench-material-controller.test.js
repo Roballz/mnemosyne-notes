@@ -102,3 +102,61 @@ test('resuming an old broad-scope draft does not authorize its unselected global
     assert.equal(f.targetReads,0);
     assert.equal(interruptedArchiveSetup({mode:'archive',status:'interrupted',plan:[{}],batches:[],messages:[{role:'assistant',kind:'plan',content:''}]}),false);
 });
+
+test('plain world IDs share the old read cache, permission check, draft and archive destination',async()=>{
+    const f=fixture({selectedTargetIds:[ref('甲书',1).id]}),{c,a}=f;
+    const id='world:甲书:1';
+    a.content='已选材料'+'甲'.repeat(40000);
+    await c.open();
+    const job=await c.newJob();
+    await c.captureFor(job,'edit');
+    assert.ok(c.materialCatalog.includes(id));
+    assert.ok(!c.materialCatalog.includes(a.id));
+    const args={operations:[{action:'patch',target:id,edits:[{oldText:'已选材料',newText:'已修改'}]}],
+        report:{cleared:[{key:'key',into:[id]}]}};
+    const tool=(name,args)=>c.onTool(job,'edit',name,args);
+    assert.deepEqual((await tool('propose_changes',args)).ids,[id]);
+    await assert.rejects(tool('read_settings',{ids:[id,a.id]}),/重复/);
+    await assert.rejects(tool('read_settings',{ids:['world:甲书:2']}),/未选中/);
+    await assert.rejects(tool('propose_changes',{operations:[{action:'delete',target:'world:甲书:2'}]}),/未选中/);
+    const [read]=await tool('read_settings',{ids:[id],length:4});
+    assert.equal(read.id,id);assert.equal(read.content,'已选材料');
+    assert.equal((await tool('read_settings',{ids:[a.id],length:4}))[0].unchanged,true);
+    const result=await tool('propose_changes',args);
+    assert.equal(result.items[0].target,id);
+    assert.deepEqual(result.report.cleared[0].into,[id]);
+    const batch=c.currentBatch();
+    assert.equal(batch.items[0].target.id,a.id);
+    assert.deepEqual(batch.report.cleared[0].into,[a.id]);
+    assert.equal((await tool('read_drafts',{})).items[0].target,id);
+    assert.ok(taskInstructions(job,c.settings,'edit').includes(id));
+    assert.deepEqual(job.selectedTargetIds,[a.id]);
+    assert.equal(f.targetReads,0);
+});
+
+test('old snapshot retains the exact encoded target and full body when staged for restore',async()=>{
+    const {c,a,scope}=fixture();
+    await c.open();
+    c.api.targets.readTarget=async target=>{assert.equal(target.id,a.id);return {content:'current'};};
+    const snapshot={id:'snap',scopeKey:scope.chatKey,target:ref('甲书',1),before:{content:'旧'.repeat(40000)},title:'甲一'};
+    await c.stageRestore(snapshot);
+    const item=c.currentBatch().items[0];
+    assert.deepEqual(item.target,snapshot.target);
+    assert.deepEqual(item.after,snapshot.before);
+    assert.deepEqual(c.job.selectedTargetIds,[a.id]);
+});
+
+test('colon and literal percent sequences stay distinct in inline materials, catalogs and temporary IDs',async()=>{
+    const {targetMaterial}=await import('../lib/workbench/context.js');
+    const {modelId,storedId}=await import('../lib/workbench/target-ids.js');
+    for(const name of ['甲:乙:正史','书:new','书%3A','书:','100%','%E5%9C%B0','甲&"乙','甲 乙']){
+        const t=ref(name,0);
+        assert.equal(storedId(modelId(t.id)),t.id);
+        assert.equal(storedId(t.id),t.id);
+        assert.ok(targetMaterial(t).includes('id="'+modelId(t.id)+'"'));
+        const created=t.id.slice(0,-1)+'new:entry-123';
+        assert.equal(storedId(modelId(created)),created);
+    }
+    assert.equal(modelId(ref('甲:乙:正史',0).id),'world:甲:乙:正史:0');
+    assert.notEqual(modelId(ref('书%3A',0).id),modelId(ref('书:',0).id));
+});

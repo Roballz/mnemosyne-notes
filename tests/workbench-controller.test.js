@@ -343,7 +343,9 @@ test('failed proposals retain drafts and diagnostic history across reload, discu
     c.api.runWorkbench=async(_,options)=>{
         requests++;assert.ok(options.tools.some(t=>t.name==='propose_changes'));
         assert.match(options.messages.at(-1).content,/补丁原文未唯一命中/);
-        assert.ok(options.messages.at(-1).content.includes(priorTarget));
+        assert.ok(priorTarget.startsWith('world:'+encodeURIComponent('合成世界')+':new:entry-'));
+        assert.ok(options.messages.at(-1).content.includes(decodeURIComponent(priorTarget)));
+        assert.ok(!options.messages.at(-1).content.includes(priorTarget));
         assert.match(options.messages.at(-1).content,/补充的重试要求/);
         await options.onTool('propose_changes',{operations:[createFormal('## S-192 手动重试草案\n事实乙')]});
         return {text:'请审核本批修改。'};
@@ -351,6 +353,7 @@ test('failed proposals retain drafts and diagnostic history across reload, discu
     await c.send('补充的重试要求',{retry:true});
     assert.equal(requests,3);assert.equal(c.job.status,'review');assert.equal(c.job.failure,undefined);
     assert.equal(c.job.batches[0].items.length,2);assert.equal(saved.length,0);
+    assert.equal(c.job.batches[0].items[0].target.id,priorTarget);
     assert.deepEqual(c.job.messages.find(m=>m.kind==='failure'),originalFailure);
     assert.deepEqual(jobs.get(job.id).messages.find(m=>m.kind==='failure'),originalFailure);
     c.job.failure=originalFailure.failure;c.job.batches[0].status='partial';
